@@ -1,0 +1,6 @@
+/enaire-drones
+/dist/
+*.exe
+*.out
+*.test
+coverage.txt
