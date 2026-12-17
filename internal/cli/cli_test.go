@@ -190,6 +190,47 @@ func TestAppCheckCommand(t *testing.T) {
 					},
 				},
 			})
+		case enaire.LayerAerodromos:
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"features": []map[string]any{
+					{
+						"attributes": map[string]any{
+							"OBJECTID":    701,
+							"IDENT_TXT":   "LEMD",
+							"NAME_TXT":    "MADRID-BARAJAS",
+							"TYPE_CODE":   "AERODROMO",
+							"WORKHR_CODE": "H24",
+						},
+					},
+				},
+			})
+		case enaire.LayerEACFIZ:
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"features": []map[string]any{
+					{
+						"attributes": map[string]any{
+							"OBJECTID":    801,
+							"IDENT_TXT":   "CTR_LEMD",
+							"NAME_TXT":    "MADRID CTR",
+							"TYPE_CODE":   "CTR",
+							"WORKHR_CODE": "H24",
+						},
+					},
+				},
+			})
+		case enaire.LayerAvisos:
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"features": []map[string]any{
+					{
+						"attributes": map[string]any{
+							"OBJECTID":  901,
+							"IDENT_TXT": "AV01",
+							"NAME_TXT":  "PROHIBIDO VFR ZONA",
+							"TYPE_CODE": "PROHIBIDO VFR",
+						},
+					},
+				},
+			})
 		case enaire.LayerUrban:
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"features": []map[string]any{
@@ -239,6 +280,51 @@ func TestAppCheckCommand(t *testing.T) {
 		}
 		if !strings.Contains(humanOut, "LER163") || !strings.Contains(humanOut, "PALACIO REAL SPOOF") {
 			t.Fatalf("expected sanitized zone in human output: %s", humanOut)
+		}
+		if !strings.Contains(humanOut, "Aerodrome Zones") || !strings.Contains(humanOut, "LEMD") {
+			t.Fatalf("expected Aerodrome Zones section in human output: %s", humanOut)
+		}
+		if !strings.Contains(humanOut, "EAC/FIZ") || !strings.Contains(humanOut, "CTR_LEMD") {
+			t.Fatalf("expected EAC/FIZ section in human output: %s", humanOut)
+		}
+		if !strings.Contains(humanOut, "PROHIBIDO VFR") || !strings.Contains(strings.ToLower(humanOut), "do not set has_restrictions") {
+			t.Fatalf("expected highlighted avisos warning in human output: %s", humanOut)
+		}
+	})
+
+	t.Run("zero matches with omitted layers emits explicit null JSON and partial coverage human text", func(t *testing.T) {
+		emptyHandler := func(w http.ResponseWriter, r *http.Request) {
+			_ = json.NewEncoder(w).Encode(map[string]any{"features": []any{}})
+		}
+		app, out, errBuf := newTestApp(t, emptyHandler)
+		if code := app.Run(context.Background(), []string{"check", "--lat", "40.0", "--lon", "-4.0"}); code != ExitOK {
+			t.Fatalf("got exit %d, want 0; stderr=%s", code, errBuf.String())
+		}
+		if !strings.Contains(out.String(), `"has_restrictions": null`) {
+			t.Fatalf("expected explicit null has_restrictions in JSON output:\n%s", out.String())
+		}
+		if !strings.Contains(out.String(), `"no_matches_in_queried_layers_partial_coverage"`) {
+			t.Fatalf("expected partial coverage check_status in JSON output:\n%s", out.String())
+		}
+
+		out.Reset()
+		errBuf.Reset()
+		if code := app.Run(context.Background(), []string{"check", "--lat", "40.0", "--lon", "-4.0", "--human"}); code != ExitOK {
+			t.Fatalf("got exit %d, want 0; stderr=%s", code, errBuf.String())
+		}
+		if !strings.Contains(out.String(), "unknown (partial coverage") {
+			t.Fatalf("expected partial coverage status in human output:\n%s", out.String())
+		}
+	})
+
+	t.Run("out-of-coverage swapped coordinates return exit 2 with swap hint", func(t *testing.T) {
+		app, _, errBuf := newTestApp(t, handler)
+		code := app.Run(context.Background(), []string{"check", "--lat", "-3.7038", "--lon", "40.4168"})
+		if code != ExitUsage {
+			t.Fatalf("expected exit %d for swapped coords, got %d (stderr=%s)", ExitUsage, code, errBuf.String())
+		}
+		if !strings.Contains(errBuf.String(), "outside ENAIRE Spain airspace coverage") || !strings.Contains(errBuf.String(), "did you swap --lat and --lon?") {
+			t.Fatalf("expected Spain coverage and swap hint in stderr: %s", errBuf.String())
 		}
 	})
 

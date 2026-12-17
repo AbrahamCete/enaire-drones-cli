@@ -64,14 +64,25 @@ func TestValidateLoopbackBaseURL(t *testing.T) {
 
 func TestValidateCoordinatesAndRadius(t *testing.T) {
 	coordTests := []struct {
-		name    string
-		lat     float64
-		lon     float64
-		wantErr bool
+		name         string
+		lat          float64
+		lon          float64
+		wantErr      bool
+		wantContains string
+		wantSwapHint bool
 	}{
 		{name: "madrid center", lat: 40.4168, lon: -3.7038},
-		{name: "equator prime meridian", lat: 0, lon: 0},
-		{name: "valid extremes", lat: -90, lon: 180},
+		{name: "canarias tenerife", lat: 28.4636, lon: -16.2518},
+		{name: "menorca east", lat: 39.95, lon: 4.32},
+		{name: "coverage south-west corner", lat: CoverageMinLat, lon: CoverageMinLon},
+		{name: "coverage north-east corner", lat: CoverageMaxLat, lon: CoverageMaxLon},
+		{name: "equator prime meridian outside coverage", lat: 0, lon: 0, wantErr: true, wantContains: "outside ENAIRE Spain airspace coverage"},
+		{name: "wgs84 extreme outside coverage", lat: -90, lon: 180, wantErr: true, wantContains: "outside ENAIRE Spain airspace coverage"},
+		{name: "new york outside coverage", lat: 40.7128, lon: -74.0060, wantErr: true, wantContains: "outside ENAIRE Spain airspace coverage"},
+		{name: "london outside coverage", lat: 51.5074, lon: -0.1278, wantErr: true, wantContains: "outside ENAIRE Spain airspace coverage"},
+		{name: "swapped madrid coords trigger swap hint", lat: -3.7038, lon: 40.4168, wantErr: true, wantContains: "outside ENAIRE Spain airspace coverage", wantSwapHint: true},
+		{name: "swapped barcelona coords trigger swap hint", lat: 2.1734, lon: 41.3851, wantErr: true, wantContains: "outside ENAIRE Spain airspace coverage", wantSwapHint: true},
+		{name: "swapped tenerife coords trigger swap hint", lat: -16.2518, lon: 28.4636, wantErr: true, wantContains: "outside ENAIRE Spain airspace coverage", wantSwapHint: true},
 		{name: "lat too high", lat: 90.0001, lon: 0, wantErr: true},
 		{name: "lat too low", lat: -90.0001, lon: 0, wantErr: true},
 		{name: "lon too high", lat: 0, lon: 180.0001, wantErr: true},
@@ -83,10 +94,27 @@ func TestValidateCoordinatesAndRadius(t *testing.T) {
 	for _, tt := range coordTests {
 		t.Run("coord_"+tt.name, func(t *testing.T) {
 			err := ValidateCoordinates(tt.lat, tt.lon)
-			if tt.wantErr && err == nil {
-				t.Fatalf("expected error for (%v, %v)", tt.lat, tt.lon)
+			if tt.wantErr {
+				if err == nil {
+					t.Fatalf("expected error for (%v, %v)", tt.lat, tt.lon)
+				}
+				var valErr *ValidationError
+				if !errors.As(err, &valErr) {
+					t.Fatalf("expected *ValidationError, got %T: %v", err, err)
+				}
+				if tt.wantContains != "" && !strings.Contains(err.Error(), tt.wantContains) {
+					t.Fatalf("expected error containing %q, got %q", tt.wantContains, err.Error())
+				}
+				hasHint := strings.Contains(err.Error(), "did you swap --lat and --lon?")
+				if tt.wantSwapHint && !hasHint {
+					t.Fatalf("expected swap hint in error, got %q", err.Error())
+				}
+				if !tt.wantSwapHint && hasHint {
+					t.Fatalf("unexpected swap hint in error: %q", err.Error())
+				}
+				return
 			}
-			if !tt.wantErr && err != nil {
+			if err != nil {
 				t.Fatalf("unexpected error: %v", err)
 			}
 		})
@@ -568,12 +596,13 @@ func TestClientPaginationAndPartialCounts(t *testing.T) {
 	})
 }
 
-// Regression tests for H02 (future/advisory NOTAMs), H03 (incomplete checks -> null has_restrictions), and M01 (sibling cancel cause).
+// Regression tests for H02 (future/advisory NOTAMs), H03 (incomplete checks -> null has_restrictions),
+// M01 (sibling cancel cause), and PR #351 review fixes (aerodrome/EAC_FIZ layers, partial coverage null, avisos warning).
 func TestClientCheckLocation(t *testing.T) {
 	t.Run("with restrictions and urban notice", func(t *testing.T) {
 		_, client := newMockENAIREServer(t, func(w http.ResponseWriter, r *http.Request) {
 			switch r.URL.Path {
-			case LayerNOTAMs, LayerAvisos:
+			case LayerNOTAMs, LayerAvisos, LayerAerodromos, LayerEACFIZ:
 				_ = json.NewEncoder(w).Encode(map[string]any{"features": []any{}})
 			case LayerRestrictedZones:
 				_ = json.NewEncoder(w).Encode(map[string]any{
@@ -612,12 +641,137 @@ func TestClientCheckLocation(t *testing.T) {
 		if res.UrbanNoticeApplicable == nil || !*res.UrbanNoticeApplicable {
 			t.Fatalf("expected urban_notice_applicable=true")
 		}
-		if len(res.QueriedLayers) != 5 || len(res.OmittedLayers) == 0 {
-			t.Fatalf("expected explicit queried/omitted layers metadata")
+		if len(res.QueriedLayers) != 7 || len(res.OmittedLayers) == 0 {
+			t.Fatalf("expected 7 queried layers and non-empty omitted layers, got queried=%v omitted=%v", res.QueriedLayers, res.OmittedLayers)
+		}
+		for _, omitted := range res.OmittedLayers {
+			if omitted == "aerodromes_ctr_atz" {
+				t.Fatalf("aerodromes_ctr_atz must be removed from omitted_layers now that ZG_Aerodromos and ZG_EAC_FIZ are queried")
+			}
 		}
 	})
 
-	t.Run("H02 future-only NOTAM does not set has_restrictions=true now", func(t *testing.T) {
+	t.Run("aerodrome zone match sets has_restrictions=true even when restricted_zones is empty", func(t *testing.T) {
+		_, client := newMockENAIREServer(t, func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == LayerAerodromos {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"features": []map[string]any{
+						{"attributes": map[string]any{"OBJECTID": 701, "IDENT_TXT": "LEMD", "NAME_TXT": "ADOLFO SUAREZ MADRID-BARAJAS", "TYPE_CODE": "AERODROMO", "WORKHR_CODE": "H24"}},
+					},
+				})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"features": []any{}})
+		})
+
+		res, err := client.CheckLocation(context.Background(), 40.4722, -3.5608, 0)
+		if err != nil {
+			t.Fatalf("CheckLocation failed: %v", err)
+		}
+		if res.HasRestrictions == nil || !*res.HasRestrictions {
+			t.Fatalf("expected has_restrictions=true on aerodrome match, got %+v", res)
+		}
+		if res.CheckStatus != "restrictions_found" {
+			t.Fatalf("expected check_status=restrictions_found, got %q", res.CheckStatus)
+		}
+		if res.Counts.AerodromeZones != 1 || len(res.AerodromeZones) != 1 || res.AerodromeZones[0].Ident != "LEMD" {
+			t.Fatalf("expected 1 LEMD aerodrome zone, got counts=%+v zones=%+v", res.Counts, res.AerodromeZones)
+		}
+	})
+
+	t.Run("eac_fiz zone match sets has_restrictions=true", func(t *testing.T) {
+		_, client := newMockENAIREServer(t, func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == LayerEACFIZ {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"features": []map[string]any{
+						{"attributes": map[string]any{"OBJECTID": 801, "IDENT_TXT": "CTR_LEMD", "NAME_TXT": "MADRID CTR", "TYPE_CODE": "CTR", "WORKHR_CODE": "H24"}},
+					},
+				})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"features": []any{}})
+		})
+
+		res, err := client.CheckLocation(context.Background(), 40.4722, -3.5608, 0)
+		if err != nil {
+			t.Fatalf("CheckLocation failed: %v", err)
+		}
+		if res.HasRestrictions == nil || !*res.HasRestrictions {
+			t.Fatalf("expected has_restrictions=true on EAC/FIZ match, got %+v", res)
+		}
+		if res.Counts.EACFIZZones != 1 || len(res.EACFIZZones) != 1 || res.EACFIZZones[0].Ident != "CTR_LEMD" {
+			t.Fatalf("expected 1 CTR_LEMD EAC/FIZ zone, got counts=%+v zones=%+v", res.Counts, res.EACFIZZones)
+		}
+	})
+
+	t.Run("zero matches with omitted layers emits explicit JSON null has_restrictions and partial coverage status", func(t *testing.T) {
+		_, client := newMockENAIREServer(t, func(w http.ResponseWriter, r *http.Request) {
+			_ = json.NewEncoder(w).Encode(map[string]any{"features": []any{}})
+		})
+
+		res, err := client.CheckLocation(context.Background(), 40.0, -4.0, 0)
+		if err != nil {
+			t.Fatalf("CheckLocation failed: %v", err)
+		}
+		if res.HasRestrictions != nil {
+			t.Fatalf("must never return has_restrictions=false while omitted_layers is non-empty, got %v", *res.HasRestrictions)
+		}
+		if res.CheckStatus != "no_matches_in_queried_layers_partial_coverage" {
+			t.Fatalf("expected check_status=no_matches_in_queried_layers_partial_coverage, got %q", res.CheckStatus)
+		}
+		raw, err := json.Marshal(res)
+		if err != nil {
+			t.Fatalf("json.Marshal failed: %v", err)
+		}
+		if !strings.Contains(string(raw), `"has_restrictions":null`) {
+			t.Fatalf("expected explicit null has_restrictions in JSON, got %s", string(raw))
+		}
+		foundPartialWarn := false
+		for _, w := range res.Warnings {
+			if strings.Contains(strings.ToLower(w), "omitted") || strings.Contains(strings.ToLower(w), "partial") {
+				foundPartialWarn = true
+			}
+		}
+		if !foundPartialWarn {
+			t.Fatalf("expected warning explaining partial coverage / omitted layers, got %v", res.Warnings)
+		}
+	})
+
+	t.Run("avisos only yields null has_restrictions and explicit aviso inspection warning", func(t *testing.T) {
+		_, client := newMockENAIREServer(t, func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == LayerAvisos {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"features": []map[string]any{
+						{"attributes": map[string]any{"OBJECTID": 91, "IDENT_TXT": "AV01", "NAME_TXT": "PROHIBIDO VFR ZONA", "TYPE_CODE": "PROHIBIDO VFR"}},
+					},
+				})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"features": []any{}})
+		})
+
+		res, err := client.CheckLocation(context.Background(), 40.0, -4.0, 0)
+		if err != nil {
+			t.Fatalf("CheckLocation failed: %v", err)
+		}
+		if res.HasRestrictions != nil {
+			t.Fatalf("expected has_restrictions=nil for avisos-only with omitted layers, got %v", *res.HasRestrictions)
+		}
+		if res.CheckStatus != "notices_or_future_only_partial_coverage" {
+			t.Fatalf("expected check_status=notices_or_future_only_partial_coverage, got %q", res.CheckStatus)
+		}
+		foundAvisoWarn := false
+		for _, w := range res.Warnings {
+			if strings.Contains(strings.ToLower(w), "aviso") && strings.Contains(strings.ToLower(w), "has_restrictions") {
+				foundAvisoWarn = true
+			}
+		}
+		if !foundAvisoWarn {
+			t.Fatalf("expected explicit warning highlighting avisos do not flip has_restrictions, got %v", res.Warnings)
+		}
+	})
+
+	t.Run("H02 future-only NOTAM does not set has_restrictions=true or false under partial coverage", func(t *testing.T) {
 		_, client := newMockENAIREServer(t, func(w http.ResponseWriter, r *http.Request) {
 			if r.URL.Path == LayerNOTAMs {
 				_ = json.NewEncoder(w).Encode(map[string]any{
@@ -644,20 +798,20 @@ func TestClientCheckLocation(t *testing.T) {
 		if err != nil {
 			t.Fatalf("CheckLocation failed: %v", err)
 		}
-		if res.HasRestrictions == nil || *res.HasRestrictions {
-			t.Fatalf("H02: future-only NOTAM must not assert has_restrictions=true now: %+v", res)
+		if res.HasRestrictions != nil {
+			t.Fatalf("H02+partial coverage: future-only NOTAM must yield nil has_restrictions (neither true nor false), got %v", *res.HasRestrictions)
 		}
-		if res.CheckStatus != "notices_or_future_only" || res.Counts.NOTAMsFuture != 1 {
-			t.Fatalf("expected notices_or_future_only with 1 future NOTAM: %+v", res)
+		if res.CheckStatus != "notices_or_future_only_partial_coverage" || res.Counts.NOTAMsFuture != 1 {
+			t.Fatalf("expected notices_or_future_only_partial_coverage with 1 future NOTAM: %+v", res)
 		}
 		if res.NOTAMs[0].TemporalStatus != "future" {
 			t.Fatalf("expected temporal_status=future, got %q", res.NOTAMs[0].TemporalStatus)
 		}
 	})
 
-	t.Run("H03 empty truncated restricted layer yields null has_restrictions and radius-0 honest warning", func(t *testing.T) {
+	t.Run("H03 empty truncated aerodrome or restricted layer yields null has_restrictions and radius-0 honest warning", func(t *testing.T) {
 		_, client := newMockENAIREServer(t, func(w http.ResponseWriter, r *http.Request) {
-			if r.URL.Path == LayerRestrictedZones || r.URL.Path == LayerUrban {
+			if r.URL.Path == LayerRestrictedZones || r.URL.Path == LayerAerodromos || r.URL.Path == LayerEACFIZ || r.URL.Path == LayerUrban {
 				_ = json.NewEncoder(w).Encode(map[string]any{
 					"exceededTransferLimit": true,
 					"features":              []any{},
@@ -680,10 +834,33 @@ func TestClientCheckLocation(t *testing.T) {
 		if res.CheckStatus != "incomplete" {
 			t.Fatalf("expected check_status=incomplete, got %q", res.CheckStatus)
 		}
+		truncJoined := strings.Join(res.TruncatedLayers, ",")
+		if !strings.Contains(truncJoined, "aerodrome_zones") || !strings.Contains(truncJoined, "eac_fiz_zones") {
+			t.Fatalf("expected aerodrome_zones and eac_fiz_zones in truncated_layers, got %v", res.TruncatedLayers)
+		}
 		for _, w := range res.Warnings {
 			if strings.Contains(strings.ToLower(w), "reduc") {
 				t.Fatalf("H03: warning at radius 0 must not tell user to reduce radius: %q", w)
 			}
+		}
+	})
+
+	t.Run("out-of-coverage swapped coords fail pre-IO with zero HTTP hits", func(t *testing.T) {
+		var hits atomic.Int32
+		_, client := newMockENAIREServer(t, func(w http.ResponseWriter, r *http.Request) {
+			hits.Add(1)
+			_ = json.NewEncoder(w).Encode(map[string]any{"features": []any{}})
+		})
+		_, err := client.CheckLocation(context.Background(), -3.7038, 40.4168, 0)
+		var valErr *ValidationError
+		if !errors.As(err, &valErr) {
+			t.Fatalf("expected *ValidationError for swapped coords, got %T: %v", err, err)
+		}
+		if !strings.Contains(err.Error(), "did you swap --lat and --lon?") {
+			t.Fatalf("expected swap hint, got %q", err.Error())
+		}
+		if hits.Load() != 0 {
+			t.Fatalf("expected 0 HTTP hits on out-of-coverage coords, got %d", hits.Load())
 		}
 	})
 
@@ -800,7 +977,7 @@ func TestClientSecurityGuards(t *testing.T) {
 	})
 }
 
-func TestClientLive(t *testing.T) {
+func TestLive(t *testing.T) {
 	if os.Getenv("ENAIRE_DRONES_LIVE") != "1" {
 		t.Skip("set ENAIRE_DRONES_LIVE=1 to run live ENAIRE Drones API tests")
 	}
@@ -808,15 +985,32 @@ func TestClientLive(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
 
+	t.Run("madrid barajas aerodrome check exact point", func(t *testing.T) {
+		res, err := client.CheckLocation(ctx, 40.4722, -3.5608, 0)
+		if err != nil {
+			t.Fatalf("live Barajas CheckLocation failed: %v", err)
+		}
+		t.Logf("Barajas 0m: status=%s has_restrictions=%v restricted=%d aerodromes=%d eac_fiz=%d infra=%d notams=%d avisos=%d urban=%d",
+			res.CheckStatus, res.HasRestrictions != nil && *res.HasRestrictions,
+			res.Counts.RestrictedZones, res.Counts.AerodromeZones, res.Counts.EACFIZZones,
+			res.Counts.InfrastructureZones, res.Counts.NOTAMs, res.Counts.Avisos, res.Counts.UrbanNotices)
+		if res.HasRestrictions == nil || !*res.HasRestrictions {
+			t.Fatalf("expected Barajas (40.4722, -3.5608) to report has_restrictions=true")
+		}
+		if res.Counts.AerodromeZones == 0 {
+			t.Fatalf("expected Barajas (40.4722, -3.5608) to intersect ZG_Aeródromos (layer 6)")
+		}
+	})
+
 	t.Run("madrid center check 1000m", func(t *testing.T) {
 		res, err := client.CheckLocation(ctx, 40.4168, -3.7038, 1000)
 		if err != nil {
 			t.Fatalf("live CheckLocation failed: %v", err)
 		}
-		t.Logf("Madrid 1km: status=%s has_restrictions=%v zones=%d infra=%d notams=%d avisos=%d urban=%d",
+		t.Logf("Madrid 1km: status=%s has_restrictions=%v zones=%d aerodromes=%d eac_fiz=%d infra=%d notams=%d avisos=%d urban=%d",
 			res.CheckStatus, res.HasRestrictions != nil && *res.HasRestrictions,
-			res.Counts.RestrictedZones, res.Counts.InfrastructureZones,
-			res.Counts.NOTAMs, res.Counts.Avisos, res.Counts.UrbanNotices)
+			res.Counts.RestrictedZones, res.Counts.AerodromeZones, res.Counts.EACFIZZones,
+			res.Counts.InfrastructureZones, res.Counts.NOTAMs, res.Counts.Avisos, res.Counts.UrbanNotices)
 		if res.HasRestrictions == nil || !*res.HasRestrictions || res.Counts.RestrictedZones == 0 {
 			t.Fatalf("expected Madrid center 1km to intersect restricted zones (e.g. LER163)")
 		}

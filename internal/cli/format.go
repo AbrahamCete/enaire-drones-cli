@@ -146,14 +146,47 @@ func formatTriStateBool(v *bool) string {
 	return "no"
 }
 
+func formatHasRestrictionsHuman(res *enaire.LocationCheckResult) string {
+	if res.HasRestrictions != nil {
+		if *res.HasRestrictions {
+			return "yes"
+		}
+		return "no"
+	}
+	if res.Truncated {
+		return "unknown (incomplete/truncated)"
+	}
+	if len(res.OmittedLayers) > 0 {
+		return "unknown (partial coverage — omitted layers not queried)"
+	}
+	return "unknown"
+}
+
+func renderZoneSectionHuman(buf *bytes.Buffer, title string, zones []enaire.RestrictedZone) {
+	if len(zones) == 0 {
+		return
+	}
+	fmt.Fprintf(buf, "\n%s (%d):\n", title, len(zones))
+	for _, z := range zones {
+		fmt.Fprintf(buf, "  %-10s  %-22s  %-20s  %-6s  %s\n",
+			truncate(fallbackDash(z.Ident), 10),
+			truncate(fallbackDash(z.TypeCode), 22),
+			truncate(formatLimits(z.LowerLimit, z.UpperLimit), 20),
+			truncate(fallbackDash(z.WorkHoursCode), 6),
+			sanitizeText(z.Name),
+		)
+	}
+}
+
 func renderCheckHuman(ctx context.Context, w io.Writer, res *enaire.LocationCheckResult) error {
 	var buf bytes.Buffer
-	fmt.Fprintf(&buf, "ENAIRE Drones Location Check (5 queried layers) — %.6f, %.6f (%s)\n",
-		res.Latitude, res.Longitude, formatRadiusHuman(res.RadiusMeters))
+	fmt.Fprintf(&buf, "ENAIRE Drones Location Check (%d queried layers) — %.6f, %.6f (%s)\n",
+		len(res.QueriedLayers), res.Latitude, res.Longitude, formatRadiusHuman(res.RadiusMeters))
 	fmt.Fprintf(&buf, "Check Status: %s | Restrictions in Queried Layers: %s | Urban Notice: %s | Retrieved: %s\n",
-		sanitizeText(res.CheckStatus), formatTriStateBool(res.HasRestrictions), formatTriStateBool(res.UrbanNoticeApplicable), sanitizeText(res.RetrievedAt))
-	fmt.Fprintf(&buf, "Counts: restricted_zones=%d, notams=%d (in_window=%d, schedule_unevaluated=%d, future=%d, expired=%d), avisos=%d, infrastructure_zones=%d, urban_notices=%d\n",
-		res.Counts.RestrictedZones, res.Counts.NOTAMs, res.Counts.NOTAMsInWindow, res.Counts.NOTAMsScheduleUnevaluated, res.Counts.NOTAMsFuture, res.Counts.NOTAMsExpired,
+		sanitizeText(res.CheckStatus), formatHasRestrictionsHuman(res), formatTriStateBool(res.UrbanNoticeApplicable), sanitizeText(res.RetrievedAt))
+	fmt.Fprintf(&buf, "Counts: restricted_zones=%d, aerodrome_zones=%d, eac_fiz_zones=%d, notams=%d (in_window=%d, schedule_unevaluated=%d, future=%d, expired=%d), avisos=%d, infrastructure_zones=%d, urban_notices=%d\n",
+		res.Counts.RestrictedZones, res.Counts.AerodromeZones, res.Counts.EACFIZZones,
+		res.Counts.NOTAMs, res.Counts.NOTAMsInWindow, res.Counts.NOTAMsScheduleUnevaluated, res.Counts.NOTAMsFuture, res.Counts.NOTAMsExpired,
 		res.Counts.Avisos, res.Counts.InfrastructureZones, res.Counts.UrbanNotices)
 	if len(res.OmittedLayers) > 0 {
 		fmt.Fprintf(&buf, "Not Queried Here: %s\n", sanitizeText(strings.Join(res.OmittedLayers, ", ")))
@@ -162,18 +195,9 @@ func renderCheckHuman(ctx context.Context, w io.Writer, res *enaire.LocationChec
 		fmt.Fprintf(&buf, "Warning: %s\n", sanitizeText(warn))
 	}
 
-	if len(res.RestrictedZones) > 0 {
-		fmt.Fprintf(&buf, "\nRestricted Zones (%d):\n", len(res.RestrictedZones))
-		for _, z := range res.RestrictedZones {
-			fmt.Fprintf(&buf, "  %-10s  %-22s  %-20s  %-6s  %s\n",
-				truncate(fallbackDash(z.Ident), 10),
-				truncate(fallbackDash(z.TypeCode), 22),
-				truncate(formatLimits(z.LowerLimit, z.UpperLimit), 20),
-				truncate(fallbackDash(z.WorkHoursCode), 6),
-				sanitizeText(z.Name),
-			)
-		}
-	}
+	renderZoneSectionHuman(&buf, "Restricted Zones", res.RestrictedZones)
+	renderZoneSectionHuman(&buf, "Aerodrome Zones", res.AerodromeZones)
+	renderZoneSectionHuman(&buf, "EAC/FIZ Airspace Zones", res.EACFIZZones)
 
 	if len(res.NOTAMs) > 0 {
 		fmt.Fprintf(&buf, "\nPublished Intersecting NOTAMs (%d):\n", len(res.NOTAMs))
@@ -192,7 +216,7 @@ func renderCheckHuman(ctx context.Context, w io.Writer, res *enaire.LocationChec
 	}
 
 	if len(res.Avisos) > 0 {
-		fmt.Fprintf(&buf, "\nOperational Avisos (%d):\n", len(res.Avisos))
+		fmt.Fprintf(&buf, "\nOperational Avisos (%d) [reported separately — do not flip has_restrictions; inspect carefully]:\n", len(res.Avisos))
 		for _, a := range res.Avisos {
 			label := a.Name
 			if label == "" {

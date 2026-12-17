@@ -66,6 +66,18 @@ func mockStandardHandler(w http.ResponseWriter, r *http.Request) {
 				{"attributes": map[string]any{"OBJECTID": 3, "IDENT_TXT": "LER163", "NAME_TXT": "PALACIO REAL", "TYPE_CODE": "R-Restringida", "WORKHR_CODE": "H24"}},
 			},
 		})
+	case enaire.LayerAerodromos:
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"features": []map[string]any{
+				{"attributes": map[string]any{"OBJECTID": 6, "IDENT_TXT": "LEMD", "NAME_TXT": "MADRID-BARAJAS", "TYPE_CODE": "AERODROMO", "WORKHR_CODE": "H24"}},
+			},
+		})
+	case enaire.LayerEACFIZ:
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"features": []map[string]any{
+				{"attributes": map[string]any{"OBJECTID": 7, "IDENT_TXT": "CTR_LEMD", "NAME_TXT": "MADRID CTR", "TYPE_CODE": "CTR", "WORKHR_CODE": "H24"}},
+			},
+		})
 	case enaire.LayerInfra:
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"features": []map[string]any{
@@ -117,6 +129,12 @@ func TestMCPHandshakeAndToolsList(t *testing.T) {
 		if ann["readOnlyHint"] != true || ann["destructiveHint"] != false || ann["idempotentHint"] != true || ann["openWorldHint"] != true {
 			t.Fatalf("unexpected annotations on %s: %v", tool["name"], ann)
 		}
+		if tool["name"] == "enaire_check_location" {
+			desc := strings.ToLower(tool["description"].(string))
+			if !strings.Contains(desc, "aerodrome") || !strings.Contains(desc, "eac") || !strings.Contains(desc, "aviso") {
+				t.Fatalf("enaire_check_location description should mention aerodromes, EAC/FIZ, and separate avisos inspection: %s", tool["description"])
+			}
+		}
 	}
 }
 
@@ -140,15 +158,24 @@ func TestMCPToolCallsAndValidation(t *testing.T) {
 		`{"jsonrpc":"2.0","id":17,"method":"tools/call","params":{"name":"enaire_list_notams","arguments":{"limit":1.5}}}`,
 		`{"jsonrpc":"2.0","id":18,"method":"tools/call","params":{"name":"enaire_list_zones","arguments":{"unknown":true}}}`,
 		`{"jsonrpc":"2.0","id":19,"method":"tools/call","params":{"name":"unknown_tool","arguments":{}}}`,
+		`{"jsonrpc":"2.0","id":191,"method":"tools/call","params":{"name":"enaire_check_location","arguments":{"lat":-3.7038,"lon":40.4168}}}`,
+		`{"jsonrpc":"2.0","id":192,"method":"tools/call","params":{"name":"enaire_check_location","arguments":{"lat":0,"lon":0}}}`,
 	)
 	if hits.Load() != 0 {
 		t.Fatalf("expected 0 HTTP hits on pre-I/O invalid calls, got %d", hits.Load())
 	}
+	var swappedErr string
 	for i := 1; i < len(badResps); i++ {
 		errObj, _ := badResps[i]["error"].(map[string]any)
 		if errObj == nil || int(errObj["code"].(float64)) != -32602 {
 			t.Fatalf("resp[%d]: expected -32602, got %v", i, badResps[i])
 		}
+		if idNum, ok := badResps[i]["id"].(float64); ok && int(idNum) == 191 {
+			swappedErr, _ = errObj["message"].(string)
+		}
+	}
+	if !strings.Contains(swappedErr, "outside ENAIRE Spain airspace coverage") || !strings.Contains(swappedErr, "did you swap --lat and --lon?") {
+		t.Fatalf("expected coverage + swap hint on swapped MCP coords (id=191), got %q", swappedErr)
 	}
 
 	// Valid calls across all 5 tools

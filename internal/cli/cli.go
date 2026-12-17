@@ -145,8 +145,8 @@ func (a *App) runCheck(ctx context.Context, args []string) int {
 		human     bool
 		timeout   time.Duration
 	)
-	fs.StringVar(&latRaw, "lat", "", "WGS84 latitude (-90..90)")
-	fs.StringVar(&lonRaw, "lon", "", "WGS84 longitude (-180..180)")
+	fs.StringVar(&latRaw, "lat", "", "WGS84 latitude in ENAIRE Spain coverage (19..45.5)")
+	fs.StringVar(&lonRaw, "lon", "", "WGS84 longitude in ENAIRE Spain coverage (-25..6)")
 	fs.StringVar(&radiusRaw, "radius", "", "optional search radius in meters (0..100000)")
 	fs.BoolVar(&human, "human", false, "human-readable output")
 	fs.DurationVar(&timeout, "timeout", defaultCommandTimeout, "request timeout")
@@ -186,6 +186,9 @@ func (a *App) runCheck(ctx context.Context, args []string) int {
 	}
 	lon, err := enaire.ParseStrictDecimalInRange(lonRaw, false, -180, 180, "--lon")
 	if err != nil {
+		return writeError(a.Stderr, human, err)
+	}
+	if err := enaire.ValidateCoordinates(lat, lon); err != nil {
 		return writeError(a.Stderr, human, err)
 	}
 	radius := 0.0
@@ -591,6 +594,9 @@ func parseOptionalSpatialFlags(fs *flag.FlagSet, latRaw, lonRaw, radiusRaw strin
 	if err != nil {
 		return nil, err
 	}
+	if err := enaire.ValidateCoordinates(lat, lon); err != nil {
+		return nil, err
+	}
 	radius := 0.0
 	if seen["radius"] {
 		radius, err = enaire.ParseStrictDecimalInRange(radiusRaw, false, 0, int64(enaire.MaxRadiusMeters), "--radius")
@@ -708,7 +714,7 @@ Usage:
   enaire-drones <command> [flags]
 
 Commands:
-  check      Check five ENAIRE Drones layers at a WGS84 coordinate (--lat, --lon, [--radius])
+  check      Check seven ENAIRE Drones layers at a WGS84 coordinate (--lat, --lon, [--radius])
   notams     List published UAS NOTAMs (optional spatial filter, --fir, --search, --limit)
   avisos     List operational UAS avisos (optional spatial filter, --search, --limit)
   zonas      List restricted UAS geographic zones (optional spatial filter, --type, --search, --limit)
@@ -738,16 +744,19 @@ func commandHelpText(cmd string) (string, bool) {
 	switch cmd {
 	case "check":
 		return "Usage: enaire-drones check --lat <lat> --lon <lon> [--radius <meters>] [--human] [--timeout 25s]\n" +
-			"Queries five ENAIRE Drones ArcGIS REST layers (published UAS NOTAMs, operational avisos, restricted UAS zones,\n" +
-			"infrastructure zones, and general urban notices) intersecting the WGS84 point (default --radius 0 = exact point; max 100000m).\n" +
-			"Note: informational only; omits aerodrome CTR/ATZ, aeromodelling, RVF, ENP, and AESA regulatory checks.\n", true
+			"Queries seven ENAIRE Drones ArcGIS REST layers (published UAS NOTAMs, operational avisos, restricted UAS zones,\n" +
+			"aerodrome zones, EAC/FIZ airspace zones, infrastructure zones, and general urban notices) intersecting the WGS84\n" +
+			"point within ENAIRE Spain FIR/UIR coverage (lat [19, 45.5], lon [-25, 6]; default --radius 0 = exact point; max 100000m).\n" +
+			"Note: informational only; has_restrictions=null when omitted layers remain (aeromodelling, RVF, ENP) and NEVER\n" +
+			"guarantees flight legality. Operational avisos (e.g. PROHIBIDO VFR, danger areas) are reported separately and must be inspected.\n", true
 	case "notams":
 		return "Usage: enaire-drones notams [--lat <lat> --lon <lon> [--radius <m>]] [--fir <ICAO>] [--search <text>] [--limit 50] [--human] [--timeout 25s]\n" +
 			"List published UAS NOTAMs from ENAIRE (NOTAM_UAS_APP_V3/MapServer/1) with temporal status, UTC/Madrid validity, and item D schedule.\n" +
 			"Example FIRs: LECM, LECB, GCCC.\n", true
 	case "avisos":
 		return "Usage: enaire-drones avisos [--lat <lat> --lon <lon> [--radius <m>]] [--search <text>] [--limit 50] [--human] [--timeout 25s]\n" +
-			"List operational UAS avisos (COATS, danger areas, fauna notices, etc.) from Drones_ZG_Aero_V3/MapServer/2.\n", true
+			"List operational UAS avisos (COATS, PROHIBIDO VFR, danger areas, fauna notices, etc.) from Drones_ZG_Aero_V3/MapServer/2.\n" +
+			"Note: in 'check', avisos are reported separately and do not flip has_restrictions by themselves — always inspect them.\n", true
 	case "zonas":
 		return "Usage: enaire-drones zonas [--lat <lat> --lon <lon> [--radius <m>]] [--type <type>] [--search <text>] [--limit 50] [--human] [--timeout 25s]\n" +
 			"List restricted UAS geographic zones (R-Restringida, P-Prohibida, TRA, TSA, ENR_5_5) from Drones_ZG_Aero_V3/MapServer/10.\n", true

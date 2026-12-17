@@ -1039,8 +1039,8 @@ func listTools() []toolDefinition {
 	}
 	optionalSpatialProps := func() map[string]any {
 		return map[string]any{
-			"lat":    map[string]any{"type": "number", "minimum": -90, "maximum": 90, "description": "Optional WGS84 latitude (must be provided together with lon)."},
-			"lon":    map[string]any{"type": "number", "minimum": -180, "maximum": 180, "description": "Optional WGS84 longitude (must be provided together with lat)."},
+			"lat":    map[string]any{"type": "number", "minimum": enaire.CoverageMinLat, "maximum": enaire.CoverageMaxLat, "description": "Optional WGS84 latitude within ENAIRE Spain FIR/UIR coverage [19, 45.5] (must be provided together with lon)."},
+			"lon":    map[string]any{"type": "number", "minimum": enaire.CoverageMinLon, "maximum": enaire.CoverageMaxLon, "description": "Optional WGS84 longitude within ENAIRE Spain FIR/UIR coverage [-25, 6] (must be provided together with lat)."},
 			"radius": map[string]any{"type": "number", "minimum": 0, "maximum": enaire.MaxRadiusMeters, "description": "Optional buffer radius in meters around (lat, lon); requires lat and lon (default 0 = exact point)."},
 			"search": map[string]any{"type": "string", "description": "Optional accent-insensitive free-text filter."},
 			"limit":  map[string]any{"type": "integer", "minimum": 0, "maximum": enaire.MaxLimit, "description": "Maximum records to return (default 50; 0 returns all scanned records within bounded pagination)."},
@@ -1056,14 +1056,14 @@ func listTools() []toolDefinition {
 	return []toolDefinition{
 		{
 			Name:        "enaire_check_location",
-			Description: "Query five verified ENAIRE Drones ArcGIS REST layers (published UAS NOTAMs, operational avisos, restricted UAS zones, infrastructure zones, and general urban notices) intersecting a WGS84 coordinate and optional meter radius. Informational only; omits aerodrome CTR/ATZ, aeromodelling, RVF, ENP, and AESA checks and does NOT constitute flight clearance.",
+			Description: "Query seven verified ENAIRE Drones ArcGIS REST layers (published UAS NOTAMs, operational avisos, restricted UAS zones, aerodrome zones ZG_Aerodromos, controlled/FIZ airspace zones ZG_EAC_FIZ, infrastructure zones, and general urban notices) intersecting a WGS84 coordinate within ENAIRE Spain FIR/UIR coverage (lat [19, 45.5], lon [-25, 6]) and optional meter radius. Informational only: has_restrictions is true when a queried restriction layer matches and null (never false) while omitted layers (aeromodelling, photographic RVF, environmental ENP) remain or a layer is truncated — zero matches NEVER guarantees legality to fly. IMPORTANT: operational avisos (which can include PROHIBIDO VFR, danger areas, and sensitive fauna notices) are reported separately and do NOT flip has_restrictions by themselves; agents and pilots must inspect avisos as well and verify drones.enaire.es / AESA before flight.",
 			InputSchema: map[string]any{
 				"type":                 "object",
 				"additionalProperties": false,
 				"required":             []string{"lat", "lon"},
 				"properties": map[string]any{
-					"lat":    map[string]any{"type": "number", "minimum": -90, "maximum": 90, "description": "WGS84 latitude (e.g. 40.4168 for Madrid)."},
-					"lon":    map[string]any{"type": "number", "minimum": -180, "maximum": 180, "description": "WGS84 longitude (e.g. -3.7038 for Madrid)."},
+					"lat":    map[string]any{"type": "number", "minimum": enaire.CoverageMinLat, "maximum": enaire.CoverageMaxLat, "description": "WGS84 latitude within ENAIRE Spain FIR/UIR coverage [19, 45.5] (e.g. 40.4168 for Madrid)."},
+					"lon":    map[string]any{"type": "number", "minimum": enaire.CoverageMinLon, "maximum": enaire.CoverageMaxLon, "description": "WGS84 longitude within ENAIRE Spain FIR/UIR coverage [-25, 6] (e.g. -3.7038 for Madrid)."},
 					"radius": map[string]any{"type": "number", "minimum": 0, "maximum": enaire.MaxRadiusMeters, "description": "Optional buffer radius in meters (default 0 = exact point intersection, max 100000)."},
 				},
 			},
@@ -1081,7 +1081,7 @@ func listTools() []toolDefinition {
 		},
 		{
 			Name:        "enaire_list_avisos",
-			Description: "List operational UAS avisos (COATS, danger areas, sensitive fauna zones, etc.) from ENAIRE (Drones_ZG_Aero_V3/MapServer/2).",
+			Description: "List operational UAS avisos (COATS, PROHIBIDO VFR, danger areas, sensitive fauna zones, etc.) from ENAIRE (Drones_ZG_Aero_V3/MapServer/2). Note: in enaire_check_location, avisos are reported separately and do NOT flip has_restrictions by themselves — always inspect avisos too.",
 			InputSchema: map[string]any{
 				"type":                 "object",
 				"additionalProperties": false,
@@ -1192,6 +1192,9 @@ func decodeOptionalSpatial(fields map[string]json.RawMessage) (*enaire.SpatialQu
 	}
 	lon, err := decodeDecimalInRange(lonRaw, -180, 180, "lon")
 	if err != nil {
+		return nil, err
+	}
+	if err := enaire.ValidateCoordinates(lat, lon); err != nil {
 		return nil, err
 	}
 	rad := 0.0

@@ -23,7 +23,11 @@ func init() {
 	}
 }
 
-// ValidateCoordinates validates WGS84 latitude and longitude bounds pre-I/O.
+func isWithinSpainCoverage(lat, lon float64) bool {
+	return lat >= CoverageMinLat && lat <= CoverageMaxLat && lon >= CoverageMinLon && lon <= CoverageMaxLon
+}
+
+// ValidateCoordinates validates WGS84 latitude/longitude bounds and ENAIRE Spain FIR/UIR coverage pre-I/O.
 func ValidateCoordinates(lat, lon float64) error {
 	if math.IsNaN(lat) || math.IsInf(lat, 0) {
 		return &ValidationError{Message: "latitude must be a finite number"}
@@ -36,6 +40,17 @@ func ValidateCoordinates(lat, lon float64) error {
 	}
 	if lon < -180 || lon > 180 {
 		return &ValidationError{Message: fmt.Sprintf("longitude %g out of range [-180, 180]", lon)}
+	}
+	if !isWithinSpainCoverage(lat, lon) {
+		msg := fmt.Sprintf(
+			"coordinates (%s, %s) are outside ENAIRE Spain airspace coverage (lat [%g, %g], lon [%g, %g])",
+			formatFloatCompact(lat), formatFloatCompact(lon),
+			CoverageMinLat, CoverageMaxLat, CoverageMinLon, CoverageMaxLon,
+		)
+		if isWithinSpainCoverage(lon, lat) {
+			msg += "; did you swap --lat and --lon?"
+		}
+		return &ValidationError{Message: msg}
 	}
 	return nil
 }

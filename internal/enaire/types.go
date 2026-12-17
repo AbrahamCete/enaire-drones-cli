@@ -21,22 +21,30 @@ const (
 	// DefaultListLimit is the default maximum number of items returned by list queries.
 	DefaultListLimit = 50
 
-	// LegalDisclaimer states the informational-only scope of the five queried ENAIRE Drones layers.
-	LegalDisclaimer = "Informational summary of five queried ENAIRE Drones layers (published UAS NOTAMs, operational avisos, restricted UAS zones, infrastructure zones, and general urban notices). This output does NOT constitute flight clearance or operational authorization and omits aerodrome CTR/ATZ, aeromodelling, photographic-restriction (RVF), protected natural area (ENP), and AESA regulatory checks. Always verify official ENAIRE Drones (drones.enaire.es) and AESA rules before flight."
+	// ENAIRE Spain FIR/UIR coverage bounds matching Drones_ZG_Aero_V3 MapServer fullExtent (WGS84),
+	// covering the Iberian Peninsula, Balearic Islands, Canary Islands, Ceuta, and Melilla.
+	CoverageMinLat = 19.0
+	CoverageMaxLat = 45.5
+	CoverageMinLon = -25.0
+	CoverageMaxLon = 6.0
+
+	// LegalDisclaimer states the informational-only scope of the seven queried ENAIRE Drones layers.
+	LegalDisclaimer = "Informational summary of seven queried ENAIRE Drones layers (published UAS NOTAMs, operational avisos, restricted UAS zones, aerodrome zones, EAC/FIZ controlled airspace zones, infrastructure zones, and general urban notices). has_restrictions=null or zero matches in queried layers NEVER guarantees it is legal to fly: aeromodelling, photographic-restriction (RVF), protected natural area (ENP), local, and AESA regulatory checks remain omitted, and operational avisos (e.g. PROHIBIDO VFR, danger areas) are reported separately without flipping has_restrictions. Always verify official ENAIRE Drones (drones.enaire.es) and AESA rules before flight."
 )
 
-// QueriedCheckLayers lists the five ArcGIS layers inspected by CheckLocation.
+// QueriedCheckLayers lists the seven ArcGIS layers inspected by CheckLocation.
 var QueriedCheckLayers = []string{
 	"notams",
 	"avisos",
 	"restricted_zones",
+	"aerodrome_zones",
+	"eac_fiz_zones",
 	"infrastructure_zones",
 	"urban_notices",
 }
 
 // OmittedCheckLayers lists notable ENAIRE Drones / regulatory layers NOT queried by CheckLocation.
 var OmittedCheckLayers = []string{
-	"aerodromes_ctr_atz",
 	"aeromodelling",
 	"photographic_restriction_rvf",
 	"protected_natural_areas_enp",
@@ -164,12 +172,14 @@ type LocationCheckCounts struct {
 	NOTAMsExpired             int `json:"notams_expired"`
 	Avisos                    int `json:"avisos"`
 	RestrictedZones           int `json:"restricted_zones"`
+	AerodromeZones            int `json:"aerodrome_zones"`
+	EACFIZZones               int `json:"eac_fiz_zones"`
 	InfrastructureZones       int `json:"infrastructure_zones"`
 	UrbanNotices              int `json:"urban_notices"`
 }
 
-// LocationCheckResult consolidates the five queried ENAIRE Drones layer intersections for a coordinate and radius.
-// HasRestrictions and UrbanNoticeApplicable are pointers so incomplete/truncated negative checks serialize as null (unknown) rather than false.
+// LocationCheckResult consolidates the seven queried ENAIRE Drones layer intersections for a coordinate and radius.
+// HasRestrictions and UrbanNoticeApplicable are pointers so incomplete/truncated or partial-coverage checks serialize as explicit null (unknown) rather than false.
 type LocationCheckResult struct {
 	Latitude              float64             `json:"latitude"`
 	Longitude             float64             `json:"longitude"`
@@ -186,6 +196,8 @@ type LocationCheckResult struct {
 	NOTAMs                []NOTAM             `json:"notams"`
 	Avisos                []Aviso             `json:"avisos"`
 	RestrictedZones       []RestrictedZone    `json:"restricted_zones"`
+	AerodromeZones        []RestrictedZone    `json:"aerodrome_zones"`
+	EACFIZZones           []RestrictedZone    `json:"eac_fiz_zones"`
 	InfrastructureZones   []InfraZone         `json:"infrastructure_zones"`
 	UrbanNotices          []UrbanNotice       `json:"urban_notices"`
 	Warnings              []string            `json:"warnings,omitempty"`

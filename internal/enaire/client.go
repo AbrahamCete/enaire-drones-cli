@@ -23,7 +23,9 @@ const (
 
 	// Verified read-only ArcGIS REST layer query paths under DefaultBaseURL.
 	LayerNOTAMs          = "/NOTAM/NOTAM_UAS_APP_V3/MapServer/1/query"
+	LayerEACFIZ          = "/NSF/Drones_ZG_Aero_V3/MapServer/1/query"
 	LayerAvisos          = "/NSF/Drones_ZG_Aero_V3/MapServer/2/query"
+	LayerAerodromos      = "/NSF/Drones_ZG_Aero_V3/MapServer/6/query"
 	LayerRestrictedZones = "/NSF/Drones_ZG_Aero_V3/MapServer/10/query"
 	LayerInfra           = "/NSF/Drones_ZG_Infra_V0/MapServer/11/query"
 	LayerUrban           = "/NSF/Drones_ZG_Urbano_V0/MapServer/11/query"
@@ -543,7 +545,7 @@ func fetchArcGISLayerPaginated[T any](ctx context.Context, c *Client, layerPath,
 	return all, true, true, nil
 }
 
-// CheckLocation queries the five verified ENAIRE Drones layers concurrently for one WGS84 coordinate and radius.
+// CheckLocation queries the seven verified ENAIRE Drones layers concurrently for one WGS84 coordinate and radius.
 func (c *Client) CheckLocation(ctx context.Context, lat, lon, radiusMeters float64) (*LocationCheckResult, error) {
 	if err := ValidateCoordinates(lat, lon); err != nil {
 		return nil, err
@@ -586,6 +588,12 @@ func (c *Client) CheckLocation(ctx context.Context, lat, lon, radiusMeters float
 		zoneFeats []arcGISFeature[rawAvisoOrZone]
 		zoneTrunc bool
 
+		aerodromeFeats []arcGISFeature[rawAvisoOrZone]
+		aerodromeTrunc bool
+
+		eacFIZFeats []arcGISFeature[rawAvisoOrZone]
+		eacFIZTrunc bool
+
 		infraFeats []arcGISFeature[rawInfra]
 		infraTrunc bool
 
@@ -593,7 +601,7 @@ func (c *Client) CheckLocation(ctx context.Context, lat, lon, radiusMeters float
 		urbanTrunc bool
 	)
 
-	wg.Add(5)
+	wg.Add(7)
 	go func() {
 		defer wg.Done()
 		f, _, trunc, err := fetchArcGISPage[rawNOTAM](reqCtx, c, LayerNOTAMs, notamOutFields, "notams", spatial, 0, 0, false)
@@ -620,6 +628,24 @@ func (c *Client) CheckLocation(ctx context.Context, lat, lon, radiusMeters float
 			return
 		}
 		zoneFeats, zoneTrunc = f, trunc
+	}()
+	go func() {
+		defer wg.Done()
+		f, _, trunc, err := fetchArcGISPage[rawAvisoOrZone](reqCtx, c, LayerAerodromos, zoneOutFields, "aerodrome_zones", spatial, 0, 0, false)
+		if err != nil {
+			recordErr(err)
+			return
+		}
+		aerodromeFeats, aerodromeTrunc = f, trunc
+	}()
+	go func() {
+		defer wg.Done()
+		f, _, trunc, err := fetchArcGISPage[rawAvisoOrZone](reqCtx, c, LayerEACFIZ, zoneOutFields, "eac_fiz_zones", spatial, 0, 0, false)
+		if err != nil {
+			recordErr(err)
+			return
+		}
+		eacFIZFeats, eacFIZTrunc = f, trunc
 	}()
 	go func() {
 		defer wg.Done()
@@ -655,6 +681,8 @@ func (c *Client) CheckLocation(ctx context.Context, lat, lon, radiusMeters float
 	notams := normalizeNOTAMs(notamFeats, now)
 	avisos := normalizeAvisos(avisoFeats)
 	zones := normalizeZones(zoneFeats)
+	aerodromeZones := normalizeZones(aerodromeFeats)
+	eacFIZZones := normalizeZones(eacFIZFeats)
 	infra := normalizeInfra(infraFeats)
 	urban := normalizeUrban(urbanFeats)
 
@@ -692,12 +720,21 @@ func (c *Client) CheckLocation(ctx context.Context, lat, lon, radiusMeters float
 	if zoneTrunc {
 		truncatedLayers = append(truncatedLayers, "restricted_zones")
 	}
+	if aerodromeTrunc {
+		truncatedLayers = append(truncatedLayers, "aerodrome_zones")
+	}
+	if eacFIZTrunc {
+		truncatedLayers = append(truncatedLayers, "eac_fiz_zones")
+	}
 	if infraTrunc {
 		truncatedLayers = append(truncatedLayers, "infrastructure_zones")
 	}
 	if urbanTrunc {
 		truncatedLayers = append(truncatedLayers, "urban_notices")
 	}
+
+	queriedCopy := append([]string(nil), QueriedCheckLayers...)
+	omittedCopy := append([]string(nil), OmittedCheckLayers...)
 
 	var warnings []string
 	if len(truncatedLayers) > 0 {
@@ -710,18 +747,27 @@ func (c *Client) CheckLocation(ctx context.Context, lat, lon, radiusMeters float
 	if notamsScheduleUnevaluated > 0 {
 		warnings = append(warnings, fmt.Sprintf("%d intersecting NOTAM(s) have an active date window with an item D schedule that is not automatically evaluated", notamsScheduleUnevaluated))
 	}
+	if len(avisos) > 0 {
+		warnings = append(warnings, fmt.Sprintf("%d operational aviso(s) intersect this area (may include PROHIBIDO VFR, danger areas, or sensitive fauna notices); avisos are reported separately and do not set has_restrictions by themselves — inspect avisos carefully", len(avisos)))
+	}
 
-	// H02 & H03: Do not equate future/expired NOTAMs or advisory avisos with current restrictions,
-	// and never assert false when any restriction-bearing layer is incomplete (serialize null instead).
-	restrictionFound := len(zones) > 0 || len(infra) > 0 || notamsCurrentOrUnknown > 0
-	restrictionLayerIncomplete := zoneTrunc || infraTrunc || notamTrunc
+	// Do not equate future/expired NOTAMs or advisory avisos with current restrictions,
+	// and never assert has_restrictions=false while any restriction-bearing layer is truncated
+	// OR while unqueried safety/regulatory layers remain in omitted_layers (serialize null instead).
+	restrictionFound := len(zones) > 0 || len(aerodromeZones) > 0 || len(eacFIZZones) > 0 || len(infra) > 0 || notamsCurrentOrUnknown > 0
+	restrictionLayerIncomplete := zoneTrunc || aerodromeTrunc || eacFIZTrunc || infraTrunc || notamTrunc
+	hasOmittedLayers := len(omittedCopy) > 0
 	var hasRestrictions *bool
 	if restrictionFound {
 		v := true
 		hasRestrictions = &v
-	} else if !restrictionLayerIncomplete {
+	} else if !restrictionLayerIncomplete && !hasOmittedLayers {
 		v := false
 		hasRestrictions = &v
+	}
+
+	if !restrictionFound && hasOmittedLayers {
+		warnings = append(warnings, fmt.Sprintf("No restrictions matched in the %d queried layers, but unqueried layers remain omitted (%s); has_restrictions is null (unknown) and never guarantees flight authorization", len(queriedCopy), strings.Join(omittedCopy, ", ")))
 	}
 
 	var urbanApplicable *bool
@@ -734,6 +780,9 @@ func (c *Client) CheckLocation(ctx context.Context, lat, lon, radiusMeters float
 	}
 
 	checkStatus := "no_matches_in_queried_layers"
+	if hasOmittedLayers {
+		checkStatus = "no_matches_in_queried_layers_partial_coverage"
+	}
 	switch {
 	case restrictionFound && len(truncatedLayers) > 0:
 		checkStatus = "restrictions_found_partial"
@@ -742,11 +791,12 @@ func (c *Client) CheckLocation(ctx context.Context, lat, lon, radiusMeters float
 	case restrictionLayerIncomplete || avisoTrunc || urbanTrunc:
 		checkStatus = "incomplete"
 	case notamsFuture > 0 || len(avisos) > 0:
-		checkStatus = "notices_or_future_only"
+		if hasOmittedLayers {
+			checkStatus = "notices_or_future_only_partial_coverage"
+		} else {
+			checkStatus = "notices_or_future_only"
+		}
 	}
-
-	queriedCopy := append([]string(nil), QueriedCheckLayers...)
-	omittedCopy := append([]string(nil), OmittedCheckLayers...)
 
 	return &LocationCheckResult{
 		Latitude:              lat,
@@ -766,6 +816,8 @@ func (c *Client) CheckLocation(ctx context.Context, lat, lon, radiusMeters float
 			NOTAMsExpired:             notamsExpired,
 			Avisos:                    len(avisos),
 			RestrictedZones:           len(zones),
+			AerodromeZones:            len(aerodromeZones),
+			EACFIZZones:               len(eacFIZZones),
 			InfrastructureZones:       len(infra),
 			UrbanNotices:              len(urban),
 		},
@@ -774,6 +826,8 @@ func (c *Client) CheckLocation(ctx context.Context, lat, lon, radiusMeters float
 		NOTAMs:              notams,
 		Avisos:              avisos,
 		RestrictedZones:     zones,
+		AerodromeZones:      aerodromeZones,
+		EACFIZZones:         eacFIZZones,
 		InfrastructureZones: infra,
 		UrbanNotices:        urban,
 		Warnings:            warnings,
