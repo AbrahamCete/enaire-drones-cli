@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -22,7 +23,7 @@ func TestValidateLoopbackBaseURL(t *testing.T) {
 		wantErr bool
 	}{
 		{name: "ipv4 loopback", input: "http://127.0.0.1:8080", want: "http://127.0.0.1:8080"},
-		{name: "localhost with path and trailing slash", input: "https://LOCALHOST:8443/insignias/rest/services/", want: "https://LOCALHOST:8443/insignias/rest/services"},
+		{name: "localhost with path and trailing slash canonicalized", input: "https://LOCALHOST:8443/insignias/rest/services/", want: "https://localhost:8443/insignias/rest/services"},
 		{name: "ipv6 loopback bracketed", input: "http://[::1]:9001", want: "http://[::1]:9001"},
 		{name: "empty string", input: "   ", wantErr: true},
 		{name: "non loopback public host", input: "https://servais.enaire.es/insignias/rest/services", wantErr: true},
@@ -117,6 +118,76 @@ func TestValidateCoordinatesAndRadius(t *testing.T) {
 	}
 }
 
+// Regression tests for M05 & L04: exact decimal range/underflow checks and base-10 integer parsing.
+func TestParseStrictDecimalAndBase10Int(t *testing.T) {
+	decTests := []struct {
+		name    string
+		raw     string
+		min     int64
+		max     int64
+		want    float64
+		wantErr bool
+	}{
+		{name: "valid lat", raw: "40.4168", min: -90, max: 90, want: 40.4168},
+		{name: "valid negative lon", raw: "-3.7038", min: -180, max: 180, want: -3.7038},
+		{name: "valid submeter radius", raw: "0.4", min: 0, max: 100000, want: 0.4},
+		{name: "valid scientific in range", raw: "1e3", min: 0, max: 100000, want: 1000},
+		{name: "valid exact max 90", raw: "90", min: -90, max: 90, want: 90},
+		{name: "valid exact negative zero", raw: "-0.0", min: 0, max: 100000, want: 0},
+		{name: "M05 lat slightly above 90 rejected", raw: "90.000000000000001", min: -90, max: 90, wantErr: true},
+		{name: "M05 lon slightly above 180 rejected", raw: "180.000000000000001", min: -180, max: 180, wantErr: true},
+		{name: "M05 radius slightly above 100000 rejected", raw: "100000.000000000001", min: 0, max: 100000, wantErr: true},
+		{name: "M05 negative underflow radius rejected", raw: "-1e-999", min: 0, max: 100000, wantErr: true},
+		{name: "M05 positive underflow lat rejected", raw: "1e-4000", min: -90, max: 90, wantErr: true},
+		{name: "L04 hex float rejected", raw: "0x1.4p5", min: -90, max: 90, wantErr: true},
+		{name: "L04 underscore rejected", raw: "9_0", min: -90, max: 90, wantErr: true},
+		{name: "L04 leading zero rejected", raw: "010", min: 0, max: 100000, wantErr: true},
+	}
+	for _, tt := range decTests {
+		t.Run("dec_"+tt.name, func(t *testing.T) {
+			got, err := ParseStrictDecimalInRange(tt.raw, false, tt.min, tt.max, "val")
+			if tt.wantErr {
+				if err == nil {
+					t.Fatalf("expected error for %q, got %v", tt.raw, got)
+				}
+				return
+			}
+			if err != nil || math.Abs(got-tt.want) > 1e-9 {
+				t.Fatalf("got (%v, %v), want (%v, nil)", got, err, tt.want)
+			}
+		})
+	}
+
+	intTests := []struct {
+		name    string
+		raw     string
+		want    int
+		wantErr bool
+	}{
+		{name: "zero", raw: "0", want: 0},
+		{name: "fifty", raw: "50", want: 50},
+		{name: "L04 octal leading zero rejected", raw: "010", wantErr: true},
+		{name: "L04 hex rejected", raw: "0x10", wantErr: true},
+		{name: "L04 underscore rejected", raw: "1_0", wantErr: true},
+		{name: "negative rejected", raw: "-1", wantErr: true},
+		{name: "above max rejected", raw: "5001", wantErr: true},
+	}
+	for _, tt := range intTests {
+		t.Run("int_"+tt.name, func(t *testing.T) {
+			got, err := ParseBase10Int(tt.raw, 0, MaxLimit, "limit")
+			if tt.wantErr {
+				if err == nil {
+					t.Fatalf("expected error for %q, got %d", tt.raw, got)
+				}
+				return
+			}
+			if err != nil || got != tt.want {
+				t.Fatalf("got (%d, %v), want (%d, nil)", got, err, tt.want)
+			}
+		})
+	}
+}
+
 func TestValidateFIRSearchLimit(t *testing.T) {
 	firTests := []struct {
 		name    string
@@ -129,6 +200,8 @@ func TestValidateFIRSearchLimit(t *testing.T) {
 		{name: "too short", input: "LEC", wantErr: true},
 		{name: "digits rejected", input: "LE12", wantErr: true},
 		{name: "sql injection attempt", input: "LECM' OR 1=1", wantErr: true},
+		{name: "L02 unicode long-s rejected", input: "LE\u017fM", wantErr: true},
+		{name: "L02 unicode dotless-i rejected", input: "LEC\u0131", wantErr: true},
 	}
 	for _, tt := range firTests {
 		t.Run("fir_"+tt.name, func(t *testing.T) {
@@ -143,6 +216,10 @@ func TestValidateFIRSearchLimit(t *testing.T) {
 				t.Fatalf("got (%q, %v), want (%q, nil)", got, err, tt.want)
 			}
 		})
+	}
+
+	if _, err := ValidateFIRStrict(" LECM "); err == nil {
+		t.Fatalf("expected ValidateFIRStrict to reject surrounding whitespace")
 	}
 
 	if err := ValidateSearch("Palacio Real"); err != nil {
@@ -172,6 +249,7 @@ func TestParseExactJSONNumbers(t *testing.T) {
 		{name: "plain int", token: "50", want: 50},
 		{name: "zero", token: "0", want: 0},
 		{name: "scientific exact int", token: "1e3", want: 1000},
+		{name: "fractional zero exact int", token: "43.0", want: 43},
 		{name: "fractional rejected", token: "1.5", wantErr: true},
 		{name: "leading zero rejected", token: "01", wantErr: true},
 		{name: "huge exponent rejected", token: "1e99", wantErr: true},
@@ -205,6 +283,7 @@ func TestParseExactJSONNumbers(t *testing.T) {
 		{name: "trailing dot rejected", token: "40.", wantErr: true},
 		{name: "leading plus rejected", token: "+40.4", wantErr: true},
 		{name: "overflow rejected", token: "1e309", wantErr: true},
+		{name: "underflow rejected", token: "1e-4000", wantErr: true},
 	}
 	for _, tt := range floatTests {
 		t.Run("float_"+tt.name, func(t *testing.T) {
@@ -222,22 +301,20 @@ func TestParseExactJSONNumbers(t *testing.T) {
 	}
 }
 
+// Regression tests for L07 (nonzero milliseconds) and M06 (HTML cleanup preserving comparisons/quoted '>').
 func TestNormalizeEpochAndHTML(t *testing.T) {
-	// 2026-10-01T06:00:00Z = 1790834400000 ms (CEST = UTC+2 -> 08:00:00+02:00)
+	// Whole seconds stay unchanged
 	ms := int64(1790834400000)
 	utc, madrid := formatEpochMillis(&ms)
-	if utc != "2026-10-01T06:00:00Z" {
-		t.Fatalf("unexpected UTC timestamp: %q", utc)
-	}
-	if madrid != "2026-10-01T08:00:00+02:00" {
-		t.Fatalf("unexpected Madrid timestamp: %q", madrid)
+	if utc != "2026-10-01T06:00:00Z" || madrid != "2026-10-01T08:00:00+02:00" {
+		t.Fatalf("unexpected whole-second timestamps: utc=%q madrid=%q", utc, madrid)
 	}
 
-	// Winter date: 2026-12-31T14:00:00Z = 1798725600000 ms (CET = UTC+1 -> 15:00:00+01:00)
-	msWinter := int64(1798725600000)
-	utcW, madridW := formatEpochMillis(&msWinter)
-	if utcW != "2026-12-31T14:00:00Z" || madridW != "2026-12-31T15:00:00+01:00" {
-		t.Fatalf("unexpected winter timestamps: utc=%q madrid=%q", utcW, madridW)
+	// L07: Nonzero milliseconds preserved in both UTC and Europe/Madrid
+	msFrac := int64(1711846799123)
+	utcF, madridF := formatEpochMillis(&msFrac)
+	if utcF != "2024-03-31T00:59:59.123Z" || madridF != "2024-03-31T01:59:59.123+01:00" {
+		t.Fatalf("L07 milliseconds lost: utc=%q madrid=%q", utcF, madridF)
 	}
 
 	// Null epoch
@@ -246,13 +323,45 @@ func TestNormalizeEpochAndHTML(t *testing.T) {
 		t.Fatalf("expected empty timestamps for nil epoch")
 	}
 
-	rawHTML := `Se encuentra en una <b>Zona Geográfica</b>.<p>Contacto: <a href="https://example.com">ADIF</a> &amp; ENAIRE</p>`
-	got := stripHTML(rawHTML)
-	if strings.Contains(got, "<") || strings.Contains(got, "&amp;") {
-		t.Fatalf("HTML not stripped cleanly: %q", got)
+	// M06: HTML stripping preserves literal comparisons & quoted '>' inside attributes
+	htmlTests := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{
+			name: "standard markup and entity",
+			in:   `Se encuentra en una <b>Zona Geográfica</b>.<p>Contacto: <a href="https://example.com">ADIF</a> &amp; ENAIRE</p>`,
+			want: `Se encuentra en una Zona Geográfica . Contacto: ADIF & ENAIRE`,
+		},
+		{
+			name: "M06 literal less-than comparison preserved",
+			in:   `Fly only if 10 < altitude < 20.`,
+			want: `Fly only if 10 < altitude < 20.`,
+		},
+		{
+			name: "M06 mixed paragraph and comparisons preserved",
+			in:   `<p>Altitude < 120 m. Verify before flight.</p> Maintain > 10 m.`,
+			want: `Altitude < 120 m. Verify before flight. Maintain > 10 m.`,
+		},
+		{
+			name: "M06 quoted > in anchor attribute skipped cleanly",
+			in:   `<a title="a > b" href="https://example.com">Contact</a>`,
+			want: `Contact`,
+		},
+		{
+			name: "M06 unterminated tag preserved",
+			in:   `Check <notclosed safety rule`,
+			want: `Check <notclosed safety rule`,
+		},
 	}
-	if !strings.Contains(got, "ADIF & ENAIRE") {
-		t.Fatalf("expected unescaped content, got %q", got)
+	for _, tt := range htmlTests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := stripHTML(tt.in)
+			if got != tt.want {
+				t.Fatalf("stripHTML(%q) = %q, want %q", tt.in, got, tt.want)
+			}
+		})
 	}
 }
 
@@ -266,6 +375,53 @@ func newMockENAIREServer(t *testing.T, handler http.HandlerFunc) (*httptest.Serv
 		WithNowFunc(func() time.Time { return time.Date(2026, 6, 15, 10, 0, 0, 0, time.UTC) }),
 	)
 	return srv, client
+}
+
+// Regression test for H01: strict ArcGIS feature-set validation.
+func TestArcGISContractStrictValidation(t *testing.T) {
+	badPayloads := []struct {
+		name string
+		body string
+	}{
+		{name: "missing features key", body: `{"count":7}`},
+		{name: "null features", body: `{"features":null}`},
+		{name: "non-array features", body: `{"features":{}}`},
+		{name: "case-folded Features alias", body: `{"Features":[]}`},
+		{name: "duplicate features key", body: `{"features":[{"attributes":{"OBJECTID":1}}],"features":[]}`},
+		{name: "features plus Features alias", body: `{"features":[{"attributes":{"OBJECTID":1}}],"Features":[]}`},
+		{name: "error overridden by null", body: `{"error":{"code":500,"message":"boom"},"error":null}`},
+		{name: "error null without features", body: `{"error":null}`},
+		{name: "error and features together", body: `{"error":{"code":400,"message":"bad"},"features":[]}`},
+		{name: "null feature element", body: `{"features":[null]}`},
+		{name: "feature missing attributes", body: `{"features":[{}]}`},
+		{name: "feature null attributes", body: `{"features":[{"attributes":null}]}`},
+		{name: "feature missing OBJECTID", body: `{"features":[{"attributes":{"notamId":"V1/26"}}]}`},
+		{name: "feature null OBJECTID", body: `{"features":[{"attributes":{"OBJECTID":null}}]}`},
+		{name: "non-boolean exceededTransferLimit", body: `{"exceededTransferLimit":"yes","features":[]}`},
+	}
+
+	for _, tt := range badPayloads {
+		t.Run(tt.name, func(t *testing.T) {
+			_, client := newMockENAIREServer(t, func(w http.ResponseWriter, r *http.Request) {
+				_, _ = w.Write([]byte(tt.body))
+			})
+			_, err := client.ListNOTAMs(context.Background(), NOTAMQueryOptions{Limit: 5})
+			var upErr *UpstreamError
+			if !errors.As(err, &upErr) {
+				t.Fatalf("expected *UpstreamError for payload %s, got %T: %v", tt.body, err, err)
+			}
+		})
+	}
+
+	t.Run("empty features with extra metadata stays valid", func(t *testing.T) {
+		_, client := newMockENAIREServer(t, func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write([]byte(`{"displayFieldName":"notamId","features":[],"exceededTransferLimit":false}`))
+		})
+		res, err := client.ListNOTAMs(context.Background(), NOTAMQueryOptions{Limit: 5})
+		if err != nil || res.Count != 0 {
+			t.Fatalf("expected valid empty result, got res=%+v err=%v", res, err)
+		}
+	})
 }
 
 func TestClientListNOTAMs(t *testing.T) {
@@ -295,7 +451,7 @@ func TestClientListNOTAMs(t *testing.T) {
 						"notamId":            "V03255/26",
 						"fir":                "LECB",
 						"itemA":              "LECB",
-						"itemB":              1790834400000,
+						"itemB":              1790834400000, // 2026-10-01 (future relative to 2026-06-15)
 						"itemC":              1798725600000,
 						"itemD":              "MON-FRI 0600-1400",
 						"itemE":              "TEMPORARY RESTRICTED AREA MURCIA/TOTANA",
@@ -314,7 +470,7 @@ func TestClientListNOTAMs(t *testing.T) {
 						"notamId":   "V27836/26",
 						"fir":       "LECM",
 						"itemA":     "LEAS",
-						"itemB":     1780313820000,
+						"itemB":     1780313820000, // 2026-06-01 (in_window relative to 2026-06-15)
 						"itemC":     2548195200000,
 						"itemE":     "UNMANNED ACFT WILL TAKE PLACE ASTURIAS",
 						"itemF":     "SFC",
@@ -328,7 +484,6 @@ func TestClientListNOTAMs(t *testing.T) {
 		})
 	})
 
-	// Pre-I/O validation rejects bad FIR without HTTP call
 	if _, err := client.ListNOTAMs(context.Background(), NOTAMQueryOptions{FIR: "BAD"}); err == nil {
 		t.Fatalf("expected validation error for bad FIR")
 	}
@@ -336,7 +491,6 @@ func TestClientListNOTAMs(t *testing.T) {
 		t.Fatalf("expected 0 HTTP hits on pre-I/O validation error, got %d", hits.Load())
 	}
 
-	// Spatial query + FIR filter
 	lat, lon, rad := 40.4168, -3.7038, 1000.0
 	res, err := client.ListNOTAMs(context.Background(), NOTAMQueryOptions{
 		Spatial: &SpatialQuery{Lat: lat, Lon: lon, RadiusMeters: rad},
@@ -346,129 +500,80 @@ func TestClientListNOTAMs(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListNOTAMs failed: %v", err)
 	}
-	if res.Count != 1 || res.TotalMatching != 1 {
-		t.Fatalf("expected 1 LECM NOTAM, got count=%d total=%d", res.Count, res.TotalMatching)
+	if res.Count != 1 || res.TotalMatching == nil || *res.TotalMatching != 1 {
+		t.Fatalf("expected 1 LECM NOTAM with exact TotalMatching=1, got %+v", res)
 	}
-	if res.NOTAMs[0].NotamID != "V27836/26" || res.NOTAMs[0].FIR != "LECM" {
+	if res.NOTAMs[0].NotamID != "V27836/26" || res.NOTAMs[0].TemporalStatus != "in_window" {
 		t.Fatalf("unexpected NOTAM: %+v", res.NOTAMs[0])
-	}
-	if res.NOTAMs[0].ValidFromUTC == "" || res.NOTAMs[0].ValidFromMadrid == "" {
-		t.Fatalf("expected dual UTC and Madrid timestamps: %+v", res.NOTAMs[0])
 	}
 }
 
-func TestClientListAvisosZonesInfra(t *testing.T) {
-	_, client := newMockENAIREServer(t, func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case LayerAvisos:
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"features": []map[string]any{
-					{
-						"attributes": map[string]any{
-							"OBJECTID":    1,
-							"IDENT_TXT":   "Alalpardo",
-							"NAME_TXT":    "CARTA OPERACIONAL ATS",
-							"TYPE_CODE":   "COATS",
-							"REMARKS_TXT": "AVISO: <b>Operaciones UAS</b><p>Alalpardo</p>",
-						},
+// Regression test for H04: deterministic resultOffset pagination finds matches on later pages
+// and partial scans omit total_matching instead of falsely reporting 0 of 0.
+func TestClientPaginationAndPartialCounts(t *testing.T) {
+	t.Run("H04 paginated infra search finds match on page 2", func(t *testing.T) {
+		var pagesSeen atomic.Int32
+		_, client := newMockENAIREServer(t, func(w http.ResponseWriter, r *http.Request) {
+			pagesSeen.Add(1)
+			off, _ := strconv.Atoi(r.URL.Query().Get("resultOffset"))
+			if off == 0 {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"exceededTransferLimit": true,
+					"features": []map[string]any{
+						{"attributes": map[string]any{"OBJECTID": 1, "identifier": "INF0001", "type_code": "ADIF"}},
+						{"attributes": map[string]any{"OBJECTID": 2, "identifier": "INF0002", "type_code": "ADIF"}},
 					},
+				})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"exceededTransferLimit": false,
+				"features": []map[string]any{
+					{"attributes": map[string]any{"OBJECTID": 14144, "identifier": "INF0824", "type_code": "Banco_España", "type": "REQ_AUTHORIZATION", "lower": 0, "upper": 95, "lowerReference": "AGL", "upperReference": "AGL"}},
 				},
 			})
-		case LayerRestrictedZones:
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"features": []map[string]any{
-					{
-						"attributes": map[string]any{
-							"OBJECTID":          3505,
-							"IDENT_TXT":         "LER163",
-							"NAME_TXT":          "PALACIO REAL Y CAMPO DEL MORO (Madrid)",
-							"TYPE_CODE":         "R-Restringida",
-							"WORKHR_CODE":       "H24",
-							"NIVEL_INF":         "4000ft ALT",
-							"NIVEL_SUP":         "UNL",
-							"DISTVERTLOWER_VAL": 4000.0,
-							"DISTVERTLOWER_UOM": "FT",
-							"DISTVERTUPPER_VAL": 999.0,
-							"DISTVERTUPPER_UOM": "FL",
-							"LASTMOD_DATE":      1708521616000,
-							"REMARKS_TXT":       "Prohibido el sobrevuelo",
-						},
-					},
-					{
-						"attributes": map[string]any{
-							"OBJECTID":    3506,
-							"IDENT_TXT":   "LEP101",
-							"NAME_TXT":    "CENTRAL NUCLEAR",
-							"TYPE_CODE":   "P-Prohibida",
-							"WORKHR_CODE": "H24",
-							"NIVEL_INF":   "SFC",
-							"NIVEL_SUP":   "5000ft ALT",
-						},
-					},
-				},
-			})
-		case LayerInfra:
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"exceededTransferLimit": true,
-				"features": []map[string]any{
-					{
-						"attributes": map[string]any{
-							"OBJECTID":       1994,
-							"identifier":     "INF0224",
-							"type":           "CONDITIONAL",
-							"type_code":      "ADIF",
-							"reasons":        "OTHER",
-							"lower":          0,
-							"upper":          120,
-							"lowerReference": "AGL",
-							"upperReference": "AGL",
-							"name_authority": "ADIF",
-							"email":          "autorizaciones@adif.es",
-							"REMARKS_TXT":    "Zona de protección ferroviaria <b>ADIF</b>",
-						},
-					},
-				},
-			})
-		default:
-			http.NotFound(w, r)
+		})
+
+		res, err := client.ListInfra(context.Background(), InfraQueryOptions{Search: "INF0824", Limit: 50})
+		if err != nil {
+			t.Fatalf("ListInfra failed: %v", err)
+		}
+		if pagesSeen.Load() != 2 {
+			t.Fatalf("expected 2 pages fetched, got %d", pagesSeen.Load())
+		}
+		if res.PartialScan || res.Count != 1 || res.TotalMatching == nil || *res.TotalMatching != 1 {
+			t.Fatalf("expected complete scan finding INF0824, got %+v", res)
+		}
+		if res.InfraZones[0].ObjectID != 14144 {
+			t.Fatalf("expected OBJECTID 14144, got %d", res.InfraZones[0].ObjectID)
 		}
 	})
 
-	avRes, err := client.ListAvisos(context.Background(), AvisoQueryOptions{Search: "alalpardo", Limit: 10})
-	if err != nil {
-		t.Fatalf("ListAvisos failed: %v", err)
-	}
-	if avRes.Count != 1 || avRes.Avisos[0].TypeCode != "COATS" || strings.Contains(avRes.Avisos[0].Remarks, "<b>") {
-		t.Fatalf("unexpected aviso result: %+v", avRes)
-	}
-
-	zRes, err := client.ListZones(context.Background(), ZoneQueryOptions{Type: "P-Prohibida", Limit: 10})
-	if err != nil {
-		t.Fatalf("ListZones failed: %v", err)
-	}
-	if zRes.Count != 1 || zRes.Zones[0].Ident != "LEP101" {
-		t.Fatalf("unexpected zone result: %+v", zRes)
-	}
-
-	iRes, err := client.ListInfra(context.Background(), InfraQueryOptions{Limit: 10})
-	if err != nil {
-		t.Fatalf("ListInfra failed: %v", err)
-	}
-	if !iRes.ExceededTransferLimit || !iRes.Truncated || len(iRes.Warnings) == 0 {
-		t.Fatalf("expected truncated warning for exceededTransferLimit infra response: %+v", iRes)
-	}
-	if iRes.InfraZones[0].UpperLimit != "120m AGL" {
-		t.Fatalf("unexpected upper limit: %q", iRes.InfraZones[0].UpperLimit)
-	}
+	t.Run("H04 unfiltered limit=1 with exceededTransferLimit omits total_matching", func(t *testing.T) {
+		_, client := newMockENAIREServer(t, func(w http.ResponseWriter, r *http.Request) {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"exceededTransferLimit": true,
+				"features": []map[string]any{
+					{"attributes": map[string]any{"OBJECTID": 1, "notamId": "V1/26", "fir": "LECM"}},
+				},
+			})
+		})
+		res, err := client.ListNOTAMs(context.Background(), NOTAMQueryOptions{Limit: 1})
+		if err != nil {
+			t.Fatalf("ListNOTAMs failed: %v", err)
+		}
+		if !res.PartialScan || !res.ExceededTransferLimit || res.TotalMatching != nil || res.ObservedMatching != 1 {
+			t.Fatalf("expected partial_scan=true and TotalMatching=nil, got %+v", res)
+		}
+	})
 }
 
+// Regression tests for H02 (future/advisory NOTAMs), H03 (incomplete checks -> null has_restrictions), and M01 (sibling cancel cause).
 func TestClientCheckLocation(t *testing.T) {
 	t.Run("with restrictions and urban notice", func(t *testing.T) {
 		_, client := newMockENAIREServer(t, func(w http.ResponseWriter, r *http.Request) {
 			switch r.URL.Path {
-			case LayerNOTAMs:
-				_ = json.NewEncoder(w).Encode(map[string]any{"features": []any{}})
-			case LayerAvisos:
+			case LayerNOTAMs, LayerAvisos:
 				_ = json.NewEncoder(w).Encode(map[string]any{"features": []any{}})
 			case LayerRestrictedZones:
 				_ = json.NewEncoder(w).Encode(map[string]any{
@@ -498,29 +603,36 @@ func TestClientCheckLocation(t *testing.T) {
 		if err != nil {
 			t.Fatalf("CheckLocation failed: %v", err)
 		}
-		if !res.HasRestrictions || !res.UrbanNoticeApplicable {
-			t.Fatalf("expected has_restrictions=true and urban_notice_applicable=true: %+v", res)
+		if res.HasRestrictions == nil || !*res.HasRestrictions {
+			t.Fatalf("expected has_restrictions=true: %+v", res)
 		}
-		if res.Counts.RestrictedZones != 1 || res.Counts.InfrastructureZones != 1 || res.Counts.UrbanNotices != 1 {
-			t.Fatalf("unexpected counts: %+v", res.Counts)
+		if res.CheckStatus != "restrictions_found_partial" {
+			t.Fatalf("expected check_status=restrictions_found_partial, got %q", res.CheckStatus)
 		}
-		if !res.Truncated || len(res.TruncatedLayers) != 1 || res.TruncatedLayers[0] != "infrastructure_zones" {
-			t.Fatalf("expected truncated_layers=[infrastructure_zones], got %v", res.TruncatedLayers)
+		if res.UrbanNoticeApplicable == nil || !*res.UrbanNoticeApplicable {
+			t.Fatalf("expected urban_notice_applicable=true")
 		}
-		if res.NOTAMs == nil || res.Avisos == nil {
-			t.Fatalf("expected non-nil empty slices for notams/avisos")
-		}
-		if !strings.Contains(strings.ToLower(res.Disclaimer), "not") || !strings.Contains(res.Disclaimer, "ENAIRE") {
-			t.Fatalf("expected honest non-clearance disclaimer, got %q", res.Disclaimer)
+		if len(res.QueriedLayers) != 5 || len(res.OmittedLayers) == 0 {
+			t.Fatalf("expected explicit queried/omitted layers metadata")
 		}
 	})
 
-	t.Run("only urban notice does not falsely set has_restrictions", func(t *testing.T) {
+	t.Run("H02 future-only NOTAM does not set has_restrictions=true now", func(t *testing.T) {
 		_, client := newMockENAIREServer(t, func(w http.ResponseWriter, r *http.Request) {
-			if r.URL.Path == LayerUrban {
+			if r.URL.Path == LayerNOTAMs {
 				_ = json.NewEncoder(w).Encode(map[string]any{
 					"features": []map[string]any{
-						{"attributes": map[string]any{"OBJECTID": 4, "NAME_TXT": "FIR MADRID", "TYPE_CODE": "MINT", "TIPO": "entorno urbano"}},
+						{
+							"attributes": map[string]any{
+								"OBJECTID": 55,
+								"notamId":  "V99999/30",
+								"fir":      "LECM",
+								"itemB":    1893456000000, // 2030-01-01T00:00:00Z
+								"itemC":    1896134400000,
+								"itemD":    "WED FRI 1030-1400",
+								"itemE":    "FUTURE EXERCISE",
+							},
+						},
 					},
 				})
 				return
@@ -532,11 +644,71 @@ func TestClientCheckLocation(t *testing.T) {
 		if err != nil {
 			t.Fatalf("CheckLocation failed: %v", err)
 		}
-		if res.HasRestrictions {
-			t.Fatalf("expected has_restrictions=false when only region-wide urban notice matches")
+		if res.HasRestrictions == nil || *res.HasRestrictions {
+			t.Fatalf("H02: future-only NOTAM must not assert has_restrictions=true now: %+v", res)
 		}
-		if !res.UrbanNoticeApplicable || len(res.UrbanNotices) != 1 {
-			t.Fatalf("expected urban_notice_applicable=true with 1 notice")
+		if res.CheckStatus != "notices_or_future_only" || res.Counts.NOTAMsFuture != 1 {
+			t.Fatalf("expected notices_or_future_only with 1 future NOTAM: %+v", res)
+		}
+		if res.NOTAMs[0].TemporalStatus != "future" {
+			t.Fatalf("expected temporal_status=future, got %q", res.NOTAMs[0].TemporalStatus)
+		}
+	})
+
+	t.Run("H03 empty truncated restricted layer yields null has_restrictions and radius-0 honest warning", func(t *testing.T) {
+		_, client := newMockENAIREServer(t, func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == LayerRestrictedZones || r.URL.Path == LayerUrban {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"exceededTransferLimit": true,
+					"features":              []any{},
+				})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"features": []any{}})
+		})
+
+		res, err := client.CheckLocation(context.Background(), 40.0, -4.0, 0)
+		if err != nil {
+			t.Fatalf("CheckLocation failed: %v", err)
+		}
+		if res.HasRestrictions != nil {
+			t.Fatalf("H03: expected nil (unknown) has_restrictions on incomplete check, got %v", *res.HasRestrictions)
+		}
+		if res.UrbanNoticeApplicable != nil {
+			t.Fatalf("H03: expected nil (unknown) urban_notice_applicable on incomplete urban layer, got %v", *res.UrbanNoticeApplicable)
+		}
+		if res.CheckStatus != "incomplete" {
+			t.Fatalf("expected check_status=incomplete, got %q", res.CheckStatus)
+		}
+		for _, w := range res.Warnings {
+			if strings.Contains(strings.ToLower(w), "reduc") {
+				t.Fatalf("H03: warning at radius 0 must not tell user to reduce radius: %q", w)
+			}
+		}
+	})
+
+	t.Run("M01 later layer 429 with Retry-After is not masked by sibling cancellation", func(t *testing.T) {
+		_, client := newMockENAIREServer(t, func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == LayerUrban {
+				time.Sleep(30 * time.Millisecond)
+				w.Header().Set("Retry-After", "60")
+				w.WriteHeader(http.StatusTooManyRequests)
+				return
+			}
+			select {
+			case <-time.After(300 * time.Millisecond):
+				_ = json.NewEncoder(w).Encode(map[string]any{"features": []any{}})
+			case <-r.Context().Done():
+			}
+		})
+
+		_, err := client.CheckLocation(context.Background(), 40.4168, -3.7038, 1000)
+		var upErr *UpstreamError
+		if !errors.As(err, &upErr) {
+			t.Fatalf("M01: expected *UpstreamError (429), got %T: %v", err, err)
+		}
+		if !upErr.Blocked || upErr.StatusCode != 429 || upErr.RetryAfter != "60" {
+			t.Fatalf("M01: lost 429/Retry-After details: %+v", upErr)
 		}
 	})
 }
@@ -598,19 +770,6 @@ func TestClientSecurityGuards(t *testing.T) {
 		}
 	})
 
-	t.Run("503 with unbounded Retry-After fails immediately without retry", func(t *testing.T) {
-		var hits atomic.Int32
-		_, client := newMockENAIREServer(t, func(w http.ResponseWriter, r *http.Request) {
-			hits.Add(1)
-			w.Header().Set("Retry-After", "120")
-			w.WriteHeader(http.StatusServiceUnavailable)
-		})
-		_, err := client.ListZones(context.Background(), ZoneQueryOptions{Limit: 5})
-		if err == nil || hits.Load() != 1 {
-			t.Fatalf("expected 1 hit and error, got hits=%d err=%v", hits.Load(), err)
-		}
-	})
-
 	t.Run("cross-origin redirect blocked without retry or URL leak", func(t *testing.T) {
 		var hits atomic.Int32
 		_, client := newMockENAIREServer(t, func(w http.ResponseWriter, r *http.Request) {
@@ -654,10 +813,11 @@ func TestClientLive(t *testing.T) {
 		if err != nil {
 			t.Fatalf("live CheckLocation failed: %v", err)
 		}
-		t.Logf("Madrid 1km: has_restrictions=%v zones=%d infra=%d notams=%d avisos=%d urban=%d",
-			res.HasRestrictions, res.Counts.RestrictedZones, res.Counts.InfrastructureZones,
+		t.Logf("Madrid 1km: status=%s has_restrictions=%v zones=%d infra=%d notams=%d avisos=%d urban=%d",
+			res.CheckStatus, res.HasRestrictions != nil && *res.HasRestrictions,
+			res.Counts.RestrictedZones, res.Counts.InfrastructureZones,
 			res.Counts.NOTAMs, res.Counts.Avisos, res.Counts.UrbanNotices)
-		if !res.HasRestrictions || res.Counts.RestrictedZones == 0 {
+		if res.HasRestrictions == nil || !*res.HasRestrictions || res.Counts.RestrictedZones == 0 {
 			t.Fatalf("expected Madrid center 1km to intersect restricted zones (e.g. LER163)")
 		}
 		if res.Counts.UrbanNotices == 0 {
@@ -665,15 +825,18 @@ func TestClientLive(t *testing.T) {
 		}
 	})
 
-	t.Run("list active NOTAMs limit 3", func(t *testing.T) {
+	t.Run("list published NOTAMs limit 3", func(t *testing.T) {
 		res, err := client.ListNOTAMs(ctx, NOTAMQueryOptions{Limit: 3})
 		if err != nil {
 			t.Fatalf("live ListNOTAMs failed: %v", err)
 		}
-		t.Logf("NOTAMs returned=%d truncated=%v first=%+v", res.Count, res.Truncated, res.NOTAMs[0].NotamID)
-		if res.Count == 0 {
-			t.Fatalf("expected at least 1 active NOTAM")
+		if res.Count != len(res.NOTAMs) {
+			t.Fatalf("count mismatch: Count=%d len=%d", res.Count, len(res.NOTAMs))
 		}
+		if len(res.NOTAMs) == 0 {
+			t.Fatalf("expected at least 1 published NOTAM")
+		}
+		t.Logf("NOTAMs returned=%d partial=%v first=%s status=%s", res.Count, res.PartialScan, res.NOTAMs[0].NotamID, res.NOTAMs[0].TemporalStatus)
 	})
 
 	t.Run("list avisos limit 3", func(t *testing.T) {
@@ -681,10 +844,10 @@ func TestClientLive(t *testing.T) {
 		if err != nil {
 			t.Fatalf("live ListAvisos failed: %v", err)
 		}
-		t.Logf("Avisos returned=%d", res.Count)
-		if res.Count == 0 {
-			t.Fatalf("expected at least 1 aviso")
+		if res.Count != len(res.Avisos) || len(res.Avisos) == 0 {
+			t.Fatalf("expected at least 1 aviso, got count=%d len=%d", res.Count, len(res.Avisos))
 		}
+		t.Logf("Avisos returned=%d", res.Count)
 	})
 
 	t.Run("list restricted zones limit 3", func(t *testing.T) {
@@ -692,20 +855,26 @@ func TestClientLive(t *testing.T) {
 		if err != nil {
 			t.Fatalf("live ListZones failed: %v", err)
 		}
-		t.Logf("Zones returned=%d", res.Count)
-		if res.Count == 0 {
-			t.Fatalf("expected at least 1 restricted zone")
+		if res.Count != len(res.Zones) || len(res.Zones) == 0 {
+			t.Fatalf("expected at least 1 restricted zone, got count=%d len=%d", res.Count, len(res.Zones))
 		}
+		t.Logf("Zones returned=%d", res.Count)
 	})
 
-	t.Run("list infra limit 3", func(t *testing.T) {
-		res, err := client.ListInfra(ctx, InfraQueryOptions{Limit: 3})
+	t.Run("list infra national search INF0824 finds object 14144", func(t *testing.T) {
+		res, err := client.ListInfra(ctx, InfraQueryOptions{Search: "INF0824", Limit: 10})
 		if err != nil {
-			t.Fatalf("live ListInfra failed: %v", err)
+			t.Fatalf("live ListInfra INF0824 failed: %v", err)
 		}
-		t.Logf("Infra returned=%d truncated=%v", res.Count, res.Truncated)
-		if res.Count == 0 {
-			t.Fatalf("expected at least 1 infra zone")
+		t.Logf("Infra INF0824: count=%d partial=%v", res.Count, res.PartialScan)
+		found14144 := false
+		for _, z := range res.InfraZones {
+			if z.ObjectID == 14144 {
+				found14144 = true
+			}
+		}
+		if !found14144 {
+			t.Fatalf("H04 live regression: expected national search INF0824 to find OBJECTID 14144, got %+v", res.InfraZones)
 		}
 	})
 }

@@ -1,6 +1,7 @@
 package enaire
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -39,6 +40,7 @@ const (
 	maxRetryAfterDelay = time.Duration(maxRetryAfterSecs) * time.Second
 	maxRedirects       = 4
 	maxResponseBytes   = 32 << 20 // 32 MiB decompressed cap
+	maxPaginationPages = 6        // covers >24k infra records (4k/page) deterministically while remaining bounded
 	userAgent          = "enaire-drones-cli/0.1 (+https://github.com/AbrahamCete/enaire-drones-cli)"
 )
 
@@ -152,6 +154,17 @@ func ValidateLoopbackBaseURL(raw string) (string, error) {
 	if !isLoopbackHost(host) {
 		return "", &ValidationError{Message: "ENAIRE_DRONES_BASE_URL is restricted to loopback hosts (localhost, 127.0.0.1, ::1)"}
 	}
+	canonicalHost := host
+	if equalFoldASCII(host, "localhost") {
+		canonicalHost = "localhost"
+	}
+	if port != "" {
+		u.Host = net.JoinHostPort(canonicalHost, port)
+	} else if strings.Contains(canonicalHost, ":") {
+		u.Host = "[" + canonicalHost + "]"
+	} else {
+		u.Host = canonicalHost
+	}
 	return strings.TrimRight(u.String(), "/"), nil
 }
 
@@ -188,6 +201,9 @@ func NewClient(opts ...ClientOption) *Client {
 	}
 	if c.httpClient == nil {
 		tr := http.DefaultTransport.(*http.Transport).Clone()
+		if parsedBase, err := url.Parse(c.baseURL); err == nil && isLoopbackHost(parsedBase.Hostname()) {
+			tr.Proxy = nil
+		}
 		c.httpClient = &http.Client{
 			Transport:     tr,
 			CheckRedirect: makeRedirectChecker(c.baseURL),
@@ -236,7 +252,7 @@ func makeRedirectChecker(baseRaw string) func(req *http.Request, via []*http.Req
 	}
 }
 
-func (c *Client) buildQueryURL(layerPath, outFields string, spatial *SpatialQuery, recordCount int) string {
+func (c *Client) buildQueryURL(layerPath, outFields string, spatial *SpatialQuery, recordCount, offset int, ordered bool) string {
 	q := url.Values{}
 	q.Set("f", "json")
 	q.Set("returnGeometry", "false")
@@ -253,36 +269,281 @@ func (c *Client) buildQueryURL(layerPath, outFields string, spatial *SpatialQuer
 	} else {
 		q.Set("where", "1=1")
 	}
+	if ordered || offset > 0 {
+		q.Set("orderByFields", "OBJECTID ASC")
+	}
+	if offset > 0 {
+		q.Set("resultOffset", strconv.Itoa(offset))
+	}
 	if recordCount > 0 {
 		q.Set("resultRecordCount", strconv.Itoa(recordCount))
 	}
 	return c.baseURL + layerPath + "?" + q.Encode()
 }
 
-func fetchArcGISLayer[T any](ctx context.Context, c *Client, layerPath, outFields, routeLabel string, spatial *SpatialQuery, recordCount int) ([]arcGISFeature[T], bool, error) {
-	endpoint := c.buildQueryURL(layerPath, outFields, spatial, recordCount)
-	body, err := c.getJSONObject(ctx, endpoint, routeLabel)
+// decodeJSONObjectStrict decodes a JSON object checking exact duplicate keys and rejecting trailing tokens.
+func decodeJSONObjectStrict(raw []byte) (map[string]json.RawMessage, error) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	tok, err := dec.Token()
 	if err != nil {
-		return nil, false, err
+		return nil, err
 	}
-	var parsed arcGISResponse[T]
-	if err := json.Unmarshal(body, &parsed); err != nil {
-		return nil, false, &UpstreamError{Message: fmt.Sprintf("ENAIRE Drones endpoint (%s) returned invalid JSON schema", routeLabel)}
+	if delim, ok := tok.(json.Delim); !ok || delim != '{' {
+		return nil, errors.New("expected JSON object")
 	}
-	if parsed.Error != nil {
-		msg := strings.TrimSpace(parsed.Error.Message)
+	fields := make(map[string]json.RawMessage)
+	for dec.More() {
+		keyTok, err := dec.Token()
+		if err != nil {
+			return nil, err
+		}
+		key, ok := keyTok.(string)
+		if !ok {
+			return nil, errors.New("expected string key")
+		}
+		if _, dup := fields[key]; dup {
+			return nil, fmt.Errorf("duplicate key %q", key)
+		}
+		var val json.RawMessage
+		if err := dec.Decode(&val); err != nil {
+			return nil, err
+		}
+		fields[key] = val
+	}
+	endTok, err := dec.Token()
+	if err != nil {
+		return nil, err
+	}
+	if delim, ok := endTok.(json.Delim); !ok || delim != '}' {
+		return nil, errors.New("unterminated JSON object")
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); err != io.EOF {
+		return nil, errors.New("unexpected trailing tokens")
+	}
+	return fields, nil
+}
+
+// parseArcGISResponse strictly validates an ArcGIS feature-set or error JSON response (H01).
+// Rejects missing/null features, duplicate/case-folded aliases of recognized keys, null feature rows,
+// missing/null attributes, and missing/non-integral OBJECTID, while allowing empty [] and extra metadata.
+func parseArcGISResponse[T any](body []byte, routeLabel string) ([]arcGISFeature[T], []int64, bool, error) {
+	top, err := decodeJSONObjectStrict(body)
+	if err != nil {
+		return nil, nil, false, &UpstreamError{Message: fmt.Sprintf("ENAIRE Drones endpoint (%s) returned invalid JSON object", routeLabel)}
+	}
+
+	var (
+		hasError    bool
+		errorRaw    json.RawMessage
+		hasFeatures bool
+		featuresRaw json.RawMessage
+		hasExceeded bool
+		exceededRaw json.RawMessage
+	)
+
+	for k, v := range top {
+		lower := strings.ToLower(k)
+		switch lower {
+		case "error":
+			if hasError || k != "error" {
+				return nil, nil, false, &UpstreamError{Message: fmt.Sprintf("ENAIRE Drones endpoint (%s) returned ambiguous error field", routeLabel)}
+			}
+			hasError = true
+			errorRaw = trimJSONWhitespace(v)
+		case "features":
+			if hasFeatures || k != "features" {
+				return nil, nil, false, &UpstreamError{Message: fmt.Sprintf("ENAIRE Drones endpoint (%s) returned ambiguous features field", routeLabel)}
+			}
+			hasFeatures = true
+			featuresRaw = trimJSONWhitespace(v)
+		case "exceededtransferlimit":
+			if hasExceeded || k != "exceededTransferLimit" {
+				return nil, nil, false, &UpstreamError{Message: fmt.Sprintf("ENAIRE Drones endpoint (%s) returned ambiguous exceededTransferLimit field", routeLabel)}
+			}
+			hasExceeded = true
+			exceededRaw = trimJSONWhitespace(v)
+		}
+	}
+
+	if hasError {
+		if hasFeatures || len(errorRaw) == 0 || errorRaw[0] != '{' {
+			return nil, nil, false, &UpstreamError{Message: fmt.Sprintf("ENAIRE Drones endpoint (%s) returned malformed error response", routeLabel)}
+		}
+		if _, err := decodeJSONObjectStrict(errorRaw); err != nil {
+			return nil, nil, false, &UpstreamError{Message: fmt.Sprintf("ENAIRE Drones endpoint (%s) returned malformed error object", routeLabel)}
+		}
+		var arcErr arcGISError
+		if err := json.Unmarshal(errorRaw, &arcErr); err != nil {
+			return nil, nil, false, &UpstreamError{Message: fmt.Sprintf("ENAIRE Drones endpoint (%s) returned unreadable ArcGIS error", routeLabel)}
+		}
+		msg := strings.TrimSpace(arcErr.Message)
 		if msg == "" {
 			msg = "ArcGIS query failed"
 		}
-		return nil, false, &UpstreamError{
-			StatusCode: parsed.Error.Code,
-			Message:    fmt.Sprintf("ENAIRE Drones ArcGIS error on %s (code %d): %s", routeLabel, parsed.Error.Code, msg),
+		return nil, nil, false, &UpstreamError{
+			StatusCode: arcErr.Code,
+			Message:    fmt.Sprintf("ENAIRE Drones ArcGIS error on %s (code %d): %s", routeLabel, arcErr.Code, msg),
 		}
 	}
-	return parsed.Features, parsed.ExceededTransferLimit, nil
+
+	if !hasFeatures || len(featuresRaw) == 0 || featuresRaw[0] != '[' {
+		return nil, nil, false, &UpstreamError{Message: fmt.Sprintf("ENAIRE Drones endpoint (%s) returned missing or non-array features field", routeLabel)}
+	}
+
+	exceeded := false
+	if hasExceeded {
+		if bytes.Equal(exceededRaw, []byte("true")) {
+			exceeded = true
+		} else if !bytes.Equal(exceededRaw, []byte("false")) {
+			return nil, nil, false, &UpstreamError{Message: fmt.Sprintf("ENAIRE Drones endpoint (%s) returned non-boolean exceededTransferLimit", routeLabel)}
+		}
+	}
+
+	var rawElems []json.RawMessage
+	if err := json.Unmarshal(featuresRaw, &rawElems); err != nil {
+		return nil, nil, false, &UpstreamError{Message: fmt.Sprintf("ENAIRE Drones endpoint (%s) returned malformed features array", routeLabel)}
+	}
+
+	features := make([]arcGISFeature[T], 0, len(rawElems))
+	objectIDs := make([]int64, 0, len(rawElems))
+
+	for idx, el := range rawElems {
+		trimmedEl := trimJSONWhitespace(el)
+		if len(trimmedEl) == 0 || trimmedEl[0] != '{' {
+			return nil, nil, false, &UpstreamError{Message: fmt.Sprintf("ENAIRE Drones endpoint (%s) returned non-object feature at index %d", routeLabel, idx)}
+		}
+		featFields, err := decodeJSONObjectStrict(trimmedEl)
+		if err != nil {
+			return nil, nil, false, &UpstreamError{Message: fmt.Sprintf("ENAIRE Drones endpoint (%s) returned malformed feature at index %d", routeLabel, idx)}
+		}
+		var (
+			hasAttrs bool
+			attrsRaw json.RawMessage
+		)
+		for k, v := range featFields {
+			if strings.EqualFold(k, "attributes") {
+				if hasAttrs || k != "attributes" {
+					return nil, nil, false, &UpstreamError{Message: fmt.Sprintf("ENAIRE Drones endpoint (%s) returned ambiguous attributes field at index %d", routeLabel, idx)}
+				}
+				hasAttrs = true
+				attrsRaw = trimJSONWhitespace(v)
+			}
+		}
+		if !hasAttrs || len(attrsRaw) == 0 || attrsRaw[0] != '{' {
+			return nil, nil, false, &UpstreamError{Message: fmt.Sprintf("ENAIRE Drones endpoint (%s) returned missing or null attributes at index %d", routeLabel, idx)}
+		}
+		attrFields, err := decodeJSONObjectStrict(attrsRaw)
+		if err != nil {
+			return nil, nil, false, &UpstreamError{Message: fmt.Sprintf("ENAIRE Drones endpoint (%s) returned malformed attributes at index %d", routeLabel, idx)}
+		}
+		var (
+			hasOID bool
+			oidRaw json.RawMessage
+		)
+		for k, v := range attrFields {
+			if strings.EqualFold(k, "OBJECTID") {
+				if hasOID || k != "OBJECTID" {
+					return nil, nil, false, &UpstreamError{Message: fmt.Sprintf("ENAIRE Drones endpoint (%s) returned ambiguous OBJECTID at index %d", routeLabel, idx)}
+				}
+				hasOID = true
+				oidRaw = trimJSONWhitespace(v)
+			}
+		}
+		if !hasOID {
+			return nil, nil, false, &UpstreamError{Message: fmt.Sprintf("ENAIRE Drones endpoint (%s) returned feature missing OBJECTID at index %d", routeLabel, idx)}
+		}
+		oid, err := ParseExactJSONInt64(oidRaw)
+		if err != nil {
+			return nil, nil, false, &UpstreamError{Message: fmt.Sprintf("ENAIRE Drones endpoint (%s) returned invalid OBJECTID at index %d", routeLabel, idx)}
+		}
+
+		var attrs T
+		if err := json.Unmarshal(attrsRaw, &attrs); err != nil {
+			return nil, nil, false, &UpstreamError{Message: fmt.Sprintf("ENAIRE Drones endpoint (%s) returned invalid attribute types at index %d", routeLabel, idx)}
+		}
+		features = append(features, arcGISFeature[T]{Attributes: attrs})
+		objectIDs = append(objectIDs, oid)
+	}
+
+	return features, objectIDs, exceeded, nil
 }
 
-// CheckLocation queries all 5 verified ENAIRE Drones layers concurrently for one WGS84 coordinate and radius.
+func fetchArcGISPage[T any](ctx context.Context, c *Client, layerPath, outFields, routeLabel string, spatial *SpatialQuery, recordCount, offset int, ordered bool) ([]arcGISFeature[T], []int64, bool, error) {
+	endpoint := c.buildQueryURL(layerPath, outFields, spatial, recordCount, offset, ordered)
+	body, err := c.getJSONObject(ctx, endpoint, routeLabel)
+	if err != nil {
+		return nil, nil, false, err
+	}
+	return parseArcGISResponse[T](body, routeLabel)
+}
+
+// fetchArcGISLayerPaginated fetches up to maxPaginationPages deterministically using
+// orderByFields=OBJECTID ASC and resultOffset when needed (H04).
+// If paginate is false, fetches a single page (e.g. fast --limit N without local filters).
+// Returns (features, partialScan, exceededTransferLimit, error).
+func fetchArcGISLayerPaginated[T any](ctx context.Context, c *Client, layerPath, outFields, routeLabel string, spatial *SpatialQuery, targetLimit int, hasLocalFilter bool) ([]arcGISFeature[T], bool, bool, error) {
+	// Fast single-page path when no local filter is set and caller requested a small explicit limit.
+	recordCount := 0
+	if !hasLocalFilter && targetLimit > 0 {
+		recordCount = targetLimit
+	}
+
+	all := make([]arcGISFeature[T], 0)
+	seen := make(map[int64]struct{})
+	offset := 0
+	anyExceeded := false
+
+	for page := 0; page < maxPaginationPages; page++ {
+		reqCount := 0
+		if recordCount > 0 {
+			remaining := recordCount - len(all)
+			if remaining <= 0 {
+				break
+			}
+			reqCount = remaining
+		}
+		feats, oids, exceeded, err := fetchArcGISPage[T](ctx, c, layerPath, outFields, routeLabel, spatial, reqCount, offset, true)
+		if err != nil {
+			return nil, false, false, err
+		}
+		if exceeded {
+			anyExceeded = true
+		}
+
+		added := 0
+		for i, f := range feats {
+			if _, exists := seen[oids[i]]; !exists {
+				seen[oids[i]] = struct{}{}
+				all = append(all, f)
+				added++
+			}
+		}
+
+		// Complete scan reached if ArcGIS did not exceed transfer limit.
+		if !exceeded {
+			return all, false, anyExceeded, nil
+		}
+
+		// If caller asked for an explicit unfiltered limit and we already gathered enough rows,
+		// stop early; mark partialScan=true because upstream reported more records beyond this slice.
+		if !hasLocalFilter && targetLimit > 0 && len(all) >= targetLimit {
+			return all, true, true, nil
+		}
+
+		// Guard against non-advancing or empty pages on a server that ignores resultOffset.
+		if len(feats) == 0 || added == 0 {
+			return all, true, true, nil
+		}
+
+		offset += len(feats)
+	}
+
+	// Reached maxPaginationPages while exceededTransferLimit remained true.
+	return all, true, true, nil
+}
+
+// CheckLocation queries the five verified ENAIRE Drones layers concurrently for one WGS84 coordinate and radius.
 func (c *Client) CheckLocation(ctx context.Context, lat, lon, radiusMeters float64) (*LocationCheckResult, error) {
 	if err := ValidateCoordinates(lat, lon); err != nil {
 		return nil, err
@@ -292,82 +553,134 @@ func (c *Client) CheckLocation(ctx context.Context, lat, lon, radiusMeters float
 	}
 
 	spatial := &SpatialQuery{Lat: lat, Lon: lon, RadiusMeters: radiusMeters}
-	reqCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
+	reqCtx, cancelCause := context.WithCancelCause(ctx)
+	defer cancelCause(nil)
+
+	var (
+		errMu        sync.Mutex
+		firstRealErr error
+	)
+	recordErr := func(err error) {
+		if err == nil {
+			return
+		}
+		errMu.Lock()
+		// Preserve the first non-cancellation failure so a sibling's context.Canceled never masks
+		// a 429/403/5xx/ArcGIS error or Retry-After advice (M01).
+		if firstRealErr == nil || (errors.Is(firstRealErr, context.Canceled) && !errors.Is(err, context.Canceled)) {
+			firstRealErr = err
+		}
+		errMu.Unlock()
+		cancelCause(err)
+	}
 
 	var (
 		wg sync.WaitGroup
 
 		notamFeats []arcGISFeature[rawNOTAM]
 		notamTrunc bool
-		notamErr   error
 
 		avisoFeats []arcGISFeature[rawAvisoOrZone]
 		avisoTrunc bool
-		avisoErr   error
 
 		zoneFeats []arcGISFeature[rawAvisoOrZone]
 		zoneTrunc bool
-		zoneErr   error
 
 		infraFeats []arcGISFeature[rawInfra]
 		infraTrunc bool
-		infraErr   error
 
 		urbanFeats []arcGISFeature[rawUrban]
 		urbanTrunc bool
-		urbanErr   error
 	)
 
 	wg.Add(5)
 	go func() {
 		defer wg.Done()
-		notamFeats, notamTrunc, notamErr = fetchArcGISLayer[rawNOTAM](reqCtx, c, LayerNOTAMs, notamOutFields, "notams", spatial, 0)
-		if notamErr != nil {
-			cancel()
+		f, _, trunc, err := fetchArcGISPage[rawNOTAM](reqCtx, c, LayerNOTAMs, notamOutFields, "notams", spatial, 0, 0, false)
+		if err != nil {
+			recordErr(err)
+			return
 		}
+		notamFeats, notamTrunc = f, trunc
 	}()
 	go func() {
 		defer wg.Done()
-		avisoFeats, avisoTrunc, avisoErr = fetchArcGISLayer[rawAvisoOrZone](reqCtx, c, LayerAvisos, avisoOutFields, "avisos", spatial, 0)
-		if avisoErr != nil {
-			cancel()
+		f, _, trunc, err := fetchArcGISPage[rawAvisoOrZone](reqCtx, c, LayerAvisos, avisoOutFields, "avisos", spatial, 0, 0, false)
+		if err != nil {
+			recordErr(err)
+			return
 		}
+		avisoFeats, avisoTrunc = f, trunc
 	}()
 	go func() {
 		defer wg.Done()
-		zoneFeats, zoneTrunc, zoneErr = fetchArcGISLayer[rawAvisoOrZone](reqCtx, c, LayerRestrictedZones, zoneOutFields, "restricted_zones", spatial, 0)
-		if zoneErr != nil {
-			cancel()
+		f, _, trunc, err := fetchArcGISPage[rawAvisoOrZone](reqCtx, c, LayerRestrictedZones, zoneOutFields, "restricted_zones", spatial, 0, 0, false)
+		if err != nil {
+			recordErr(err)
+			return
 		}
+		zoneFeats, zoneTrunc = f, trunc
 	}()
 	go func() {
 		defer wg.Done()
-		infraFeats, infraTrunc, infraErr = fetchArcGISLayer[rawInfra](reqCtx, c, LayerInfra, infraOutFields, "infrastructure_zones", spatial, 0)
-		if infraErr != nil {
-			cancel()
+		f, _, trunc, err := fetchArcGISPage[rawInfra](reqCtx, c, LayerInfra, infraOutFields, "infrastructure_zones", spatial, 0, 0, false)
+		if err != nil {
+			recordErr(err)
+			return
 		}
+		infraFeats, infraTrunc = f, trunc
 	}()
 	go func() {
 		defer wg.Done()
-		urbanFeats, urbanTrunc, urbanErr = fetchArcGISLayer[rawUrban](reqCtx, c, LayerUrban, urbanOutFields, "urban_notices", spatial, 0)
-		if urbanErr != nil {
-			cancel()
+		f, _, trunc, err := fetchArcGISPage[rawUrban](reqCtx, c, LayerUrban, urbanOutFields, "urban_notices", spatial, 0, 0, false)
+		if err != nil {
+			recordErr(err)
+			return
 		}
+		urbanFeats, urbanTrunc = f, trunc
 	}()
 	wg.Wait()
 
-	for _, err := range []error{notamErr, avisoErr, zoneErr, infraErr, urbanErr} {
-		if err != nil {
-			return nil, err
+	if firstRealErr != nil {
+		if ctx.Err() != nil && errors.Is(firstRealErr, context.Canceled) {
+			return nil, ctx.Err()
 		}
+		return nil, firstRealErr
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 
-	notams := normalizeNOTAMs(notamFeats)
+	now := c.nowFunc()
+	notams := normalizeNOTAMs(notamFeats, now)
 	avisos := normalizeAvisos(avisoFeats)
 	zones := normalizeZones(zoneFeats)
 	infra := normalizeInfra(infraFeats)
 	urban := normalizeUrban(urbanFeats)
+
+	var (
+		notamsInWindow            int
+		notamsScheduleUnevaluated int
+		notamsFuture              int
+		notamsExpired             int
+		notamsCurrentOrUnknown    int
+	)
+	for _, n := range notams {
+		switch n.TemporalStatus {
+		case "in_window":
+			notamsInWindow++
+			notamsCurrentOrUnknown++
+		case "in_window_schedule_unevaluated":
+			notamsScheduleUnevaluated++
+			notamsCurrentOrUnknown++
+		case "future":
+			notamsFuture++
+		case "expired":
+			notamsExpired++
+		default:
+			notamsCurrentOrUnknown++
+		}
+	}
 
 	var truncatedLayers []string
 	if notamTrunc {
@@ -388,24 +701,73 @@ func (c *Client) CheckLocation(ctx context.Context, lat, lon, radiusMeters float
 
 	var warnings []string
 	if len(truncatedLayers) > 0 {
-		warnings = append(warnings, fmt.Sprintf("ArcGIS transfer limit exceeded on layer(s): %s; reduce --radius for complete results", strings.Join(truncatedLayers, ", ")))
+		if radiusMeters == 0 {
+			warnings = append(warnings, fmt.Sprintf("ArcGIS transfer limit exceeded on layer(s): %s; results are incomplete even at exact point (radius 0m)", strings.Join(truncatedLayers, ", ")))
+		} else {
+			warnings = append(warnings, fmt.Sprintf("ArcGIS transfer limit exceeded on layer(s): %s; results are incomplete (try reducing --radius)", strings.Join(truncatedLayers, ", ")))
+		}
+	}
+	if notamsScheduleUnevaluated > 0 {
+		warnings = append(warnings, fmt.Sprintf("%d intersecting NOTAM(s) have an active date window with an item D schedule that is not automatically evaluated", notamsScheduleUnevaluated))
 	}
 
-	hasRestrictions := len(notams) > 0 || len(avisos) > 0 || len(zones) > 0 || len(infra) > 0
+	// H02 & H03: Do not equate future/expired NOTAMs or advisory avisos with current restrictions,
+	// and never assert false when any restriction-bearing layer is incomplete (serialize null instead).
+	restrictionFound := len(zones) > 0 || len(infra) > 0 || notamsCurrentOrUnknown > 0
+	restrictionLayerIncomplete := zoneTrunc || infraTrunc || notamTrunc
+	var hasRestrictions *bool
+	if restrictionFound {
+		v := true
+		hasRestrictions = &v
+	} else if !restrictionLayerIncomplete {
+		v := false
+		hasRestrictions = &v
+	}
+
+	var urbanApplicable *bool
+	if len(urban) > 0 {
+		v := true
+		urbanApplicable = &v
+	} else if !urbanTrunc {
+		v := false
+		urbanApplicable = &v
+	}
+
+	checkStatus := "no_matches_in_queried_layers"
+	switch {
+	case restrictionFound && len(truncatedLayers) > 0:
+		checkStatus = "restrictions_found_partial"
+	case restrictionFound:
+		checkStatus = "restrictions_found"
+	case restrictionLayerIncomplete || avisoTrunc || urbanTrunc:
+		checkStatus = "incomplete"
+	case notamsFuture > 0 || len(avisos) > 0:
+		checkStatus = "notices_or_future_only"
+	}
+
+	queriedCopy := append([]string(nil), QueriedCheckLayers...)
+	omittedCopy := append([]string(nil), OmittedCheckLayers...)
 
 	return &LocationCheckResult{
 		Latitude:              lat,
 		Longitude:             lon,
 		RadiusMeters:          radiusMeters,
-		RetrievedAt:           c.nowFunc().In(locMadrid).Format(time.RFC3339),
+		RetrievedAt:           now.In(locMadrid).Format(time.RFC3339),
+		CheckStatus:           checkStatus,
 		HasRestrictions:       hasRestrictions,
-		UrbanNoticeApplicable: len(urban) > 0,
+		UrbanNoticeApplicable: urbanApplicable,
+		QueriedLayers:         queriedCopy,
+		OmittedLayers:         omittedCopy,
 		Counts: LocationCheckCounts{
-			NOTAMs:              len(notams),
-			Avisos:              len(avisos),
-			RestrictedZones:     len(zones),
-			InfrastructureZones: len(infra),
-			UrbanNotices:        len(urban),
+			NOTAMs:                    len(notams),
+			NOTAMsInWindow:            notamsInWindow,
+			NOTAMsScheduleUnevaluated: notamsScheduleUnevaluated,
+			NOTAMsFuture:              notamsFuture,
+			NOTAMsExpired:             notamsExpired,
+			Avisos:                    len(avisos),
+			RestrictedZones:           len(zones),
+			InfrastructureZones:       len(infra),
+			UrbanNotices:              len(urban),
 		},
 		Truncated:           len(truncatedLayers) > 0,
 		TruncatedLayers:     truncatedLayers,
@@ -420,7 +782,7 @@ func (c *Client) CheckLocation(ctx context.Context, lat, lon, radiusMeters float
 	}, nil
 }
 
-// ListNOTAMs returns active UAS NOTAMs, optionally filtered by spatial point+radius, FIR, search, and limit.
+// ListNOTAMs returns published UAS NOTAMs, optionally filtered by spatial point+radius, FIR, search, and limit.
 func (c *Client) ListNOTAMs(ctx context.Context, opts NOTAMQueryOptions) (*NOTAMListResult, error) {
 	if err := ValidateSpatialQuery(opts.Spatial); err != nil {
 		return nil, err
@@ -440,15 +802,13 @@ func (c *Client) ListNOTAMs(ctx context.Context, opts NOTAMQueryOptions) (*NOTAM
 		return nil, err
 	}
 
-	recordCount := 0
-	if fir == "" && opts.Search == "" && opts.Limit > 0 {
-		recordCount = opts.Limit
-	}
-	feats, exceeded, err := fetchArcGISLayer[rawNOTAM](ctx, c, LayerNOTAMs, notamOutFields, "notams", opts.Spatial, recordCount)
+	hasFilter := fir != "" || opts.Search != ""
+	feats, partialScan, exceeded, err := fetchArcGISLayerPaginated[rawNOTAM](ctx, c, LayerNOTAMs, notamOutFields, "notams", opts.Spatial, opts.Limit, hasFilter)
 	if err != nil {
 		return nil, err
 	}
-	all := normalizeNOTAMs(feats)
+	now := c.nowFunc()
+	all := normalizeNOTAMs(feats, now)
 
 	filtered := make([]NOTAM, 0, len(all))
 	for _, n := range all {
@@ -461,27 +821,35 @@ func (c *Client) ListNOTAMs(ctx context.Context, opts NOTAMQueryOptions) (*NOTAM
 		filtered = append(filtered, n)
 	}
 
-	totalMatching := len(filtered)
-	truncated := exceeded
+	observed := len(filtered)
+	var totalMatching *int
+	if !partialScan {
+		v := observed
+		totalMatching = &v
+	}
+	limitApplied := false
 	if opts.Limit > 0 && len(filtered) > opts.Limit {
 		filtered = filtered[:opts.Limit]
-		truncated = true
+		limitApplied = true
 	}
 
 	var warnings []string
-	if exceeded {
-		warnings = append(warnings, "ArcGIS transfer limit reached; results are partial (narrow with --lat/--lon or --radius)")
+	if partialScan {
+		warnings = append(warnings, "Upstream scan was partial (ArcGIS transfer limit reached); observed_matching is a lower bound over scanned records only")
 	}
 
 	return &NOTAMListResult{
 		Layer:                 "NOTAM/NOTAM_UAS_APP_V3/MapServer/1",
-		RetrievedAt:           c.nowFunc().In(locMadrid).Format(time.RFC3339),
+		RetrievedAt:           now.In(locMadrid).Format(time.RFC3339),
 		Spatial:               opts.Spatial,
 		FilterFIR:             fir,
 		FilterSearch:          strings.TrimSpace(opts.Search),
 		TotalMatching:         totalMatching,
+		ObservedMatching:      observed,
 		Count:                 len(filtered),
-		Truncated:             truncated,
+		PartialScan:           partialScan,
+		LimitApplied:          limitApplied,
+		Truncated:             partialScan || limitApplied,
 		ExceededTransferLimit: exceeded,
 		NOTAMs:                filtered,
 		Warnings:              warnings,
@@ -501,11 +869,8 @@ func (c *Client) ListAvisos(ctx context.Context, opts AvisoQueryOptions) (*Aviso
 		return nil, err
 	}
 
-	recordCount := 0
-	if opts.Search == "" && opts.Limit > 0 {
-		recordCount = opts.Limit
-	}
-	feats, exceeded, err := fetchArcGISLayer[rawAvisoOrZone](ctx, c, LayerAvisos, avisoOutFields, "avisos", opts.Spatial, recordCount)
+	hasFilter := opts.Search != ""
+	feats, partialScan, exceeded, err := fetchArcGISLayerPaginated[rawAvisoOrZone](ctx, c, LayerAvisos, avisoOutFields, "avisos", opts.Spatial, opts.Limit, hasFilter)
 	if err != nil {
 		return nil, err
 	}
@@ -519,16 +884,21 @@ func (c *Client) ListAvisos(ctx context.Context, opts AvisoQueryOptions) (*Aviso
 		filtered = append(filtered, a)
 	}
 
-	totalMatching := len(filtered)
-	truncated := exceeded
+	observed := len(filtered)
+	var totalMatching *int
+	if !partialScan {
+		v := observed
+		totalMatching = &v
+	}
+	limitApplied := false
 	if opts.Limit > 0 && len(filtered) > opts.Limit {
 		filtered = filtered[:opts.Limit]
-		truncated = true
+		limitApplied = true
 	}
 
 	var warnings []string
-	if exceeded {
-		warnings = append(warnings, "ArcGIS transfer limit reached; results are partial (narrow with --lat/--lon or --radius)")
+	if partialScan {
+		warnings = append(warnings, "Upstream scan was partial (ArcGIS transfer limit reached); observed_matching is a lower bound over scanned records only")
 	}
 
 	return &AvisoListResult{
@@ -537,8 +907,11 @@ func (c *Client) ListAvisos(ctx context.Context, opts AvisoQueryOptions) (*Aviso
 		Spatial:               opts.Spatial,
 		FilterSearch:          strings.TrimSpace(opts.Search),
 		TotalMatching:         totalMatching,
+		ObservedMatching:      observed,
 		Count:                 len(filtered),
-		Truncated:             truncated,
+		PartialScan:           partialScan,
+		LimitApplied:          limitApplied,
+		Truncated:             partialScan || limitApplied,
 		ExceededTransferLimit: exceeded,
 		Avisos:                filtered,
 		Warnings:              warnings,
@@ -561,11 +934,8 @@ func (c *Client) ListZones(ctx context.Context, opts ZoneQueryOptions) (*ZoneLis
 		return nil, err
 	}
 
-	recordCount := 0
-	if opts.Type == "" && opts.Search == "" && opts.Limit > 0 {
-		recordCount = opts.Limit
-	}
-	feats, exceeded, err := fetchArcGISLayer[rawAvisoOrZone](ctx, c, LayerRestrictedZones, zoneOutFields, "restricted_zones", opts.Spatial, recordCount)
+	hasFilter := opts.Type != "" || opts.Search != ""
+	feats, partialScan, exceeded, err := fetchArcGISLayerPaginated[rawAvisoOrZone](ctx, c, LayerRestrictedZones, zoneOutFields, "restricted_zones", opts.Spatial, opts.Limit, hasFilter)
 	if err != nil {
 		return nil, err
 	}
@@ -582,16 +952,21 @@ func (c *Client) ListZones(ctx context.Context, opts ZoneQueryOptions) (*ZoneLis
 		filtered = append(filtered, z)
 	}
 
-	totalMatching := len(filtered)
-	truncated := exceeded
+	observed := len(filtered)
+	var totalMatching *int
+	if !partialScan {
+		v := observed
+		totalMatching = &v
+	}
+	limitApplied := false
 	if opts.Limit > 0 && len(filtered) > opts.Limit {
 		filtered = filtered[:opts.Limit]
-		truncated = true
+		limitApplied = true
 	}
 
 	var warnings []string
-	if exceeded {
-		warnings = append(warnings, "ArcGIS transfer limit reached; results are partial (narrow with --lat/--lon or --radius)")
+	if partialScan {
+		warnings = append(warnings, "Upstream scan was partial (ArcGIS transfer limit reached); observed_matching is a lower bound over scanned records only")
 	}
 
 	return &ZoneListResult{
@@ -601,8 +976,11 @@ func (c *Client) ListZones(ctx context.Context, opts ZoneQueryOptions) (*ZoneLis
 		FilterType:            strings.TrimSpace(opts.Type),
 		FilterSearch:          strings.TrimSpace(opts.Search),
 		TotalMatching:         totalMatching,
+		ObservedMatching:      observed,
 		Count:                 len(filtered),
-		Truncated:             truncated,
+		PartialScan:           partialScan,
+		LimitApplied:          limitApplied,
+		Truncated:             partialScan || limitApplied,
 		ExceededTransferLimit: exceeded,
 		Zones:                 filtered,
 		Warnings:              warnings,
@@ -622,11 +1000,8 @@ func (c *Client) ListInfra(ctx context.Context, opts InfraQueryOptions) (*InfraL
 		return nil, err
 	}
 
-	recordCount := 0
-	if opts.Search == "" && opts.Limit > 0 {
-		recordCount = opts.Limit
-	}
-	feats, exceeded, err := fetchArcGISLayer[rawInfra](ctx, c, LayerInfra, infraOutFields, "infrastructure_zones", opts.Spatial, recordCount)
+	hasFilter := opts.Search != ""
+	feats, partialScan, exceeded, err := fetchArcGISLayerPaginated[rawInfra](ctx, c, LayerInfra, infraOutFields, "infrastructure_zones", opts.Spatial, opts.Limit, hasFilter)
 	if err != nil {
 		return nil, err
 	}
@@ -640,16 +1015,21 @@ func (c *Client) ListInfra(ctx context.Context, opts InfraQueryOptions) (*InfraL
 		filtered = append(filtered, z)
 	}
 
-	totalMatching := len(filtered)
-	truncated := exceeded
+	observed := len(filtered)
+	var totalMatching *int
+	if !partialScan {
+		v := observed
+		totalMatching = &v
+	}
+	limitApplied := false
 	if opts.Limit > 0 && len(filtered) > opts.Limit {
 		filtered = filtered[:opts.Limit]
-		truncated = true
+		limitApplied = true
 	}
 
 	var warnings []string
-	if exceeded {
-		warnings = append(warnings, "ArcGIS transfer limit reached on ZG_Infraestructuras (~14,000+ records); use --lat/--lon (and --radius) for complete local coverage")
+	if partialScan {
+		warnings = append(warnings, "Upstream scan was partial on ZG_Infraestructuras (ArcGIS transfer limit reached); observed_matching is a lower bound over scanned records only")
 	}
 
 	return &InfraListResult{
@@ -658,8 +1038,11 @@ func (c *Client) ListInfra(ctx context.Context, opts InfraQueryOptions) (*InfraL
 		Spatial:               opts.Spatial,
 		FilterSearch:          strings.TrimSpace(opts.Search),
 		TotalMatching:         totalMatching,
+		ObservedMatching:      observed,
 		Count:                 len(filtered),
-		Truncated:             truncated,
+		PartialScan:           partialScan,
+		LimitApplied:          limitApplied,
+		Truncated:             partialScan || limitApplied,
 		ExceededTransferLimit: exceeded,
 		InfraZones:            filtered,
 		Warnings:              warnings,

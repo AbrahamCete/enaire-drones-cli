@@ -2,9 +2,11 @@ package cli
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
+	"strconv"
 	"strings"
 
 	"github.com/AbrahamCete/enaire-drones-cli/internal/enaire"
@@ -63,7 +65,32 @@ func sanitizeText(s string) string {
 	return b.String()
 }
 
-func writeJSON(w io.Writer, v any) error {
+// writeBytesWithContext performs a stdout write that stops waiting promptly if ctx is canceled
+// (e.g. SIGTERM under pipe backpressure, M08), while remaining synchronous when ctx is not canceled.
+func writeBytesWithContext(ctx context.Context, w io.Writer, data []byte) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if ctx.Done() == nil {
+		_, err := w.Write(data)
+		return err
+	}
+	errCh := make(chan error, 1)
+	go func() {
+		_, err := w.Write(data)
+		errCh <- err
+	}()
+	select {
+	case err := <-errCh:
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// writeJSON serializes v as indented JSON and escapes DEL, C1, BiDi, and Unicode line/paragraph
+// controls on the wire (L13) so decoded JSON values stay identical while terminal output stays safe.
+func writeJSON(ctx context.Context, w io.Writer, v any) error {
 	var buf bytes.Buffer
 	enc := json.NewEncoder(&buf)
 	enc.SetEscapeHTML(false)
@@ -71,8 +98,7 @@ func writeJSON(w io.Writer, v any) error {
 	if err := enc.Encode(v); err != nil {
 		return err
 	}
-	_, err := w.Write(buf.Bytes())
-	return err
+	return writeBytesWithContext(ctx, w, escapeJSONDisplayControls(buf.Bytes()))
 }
 
 func fallbackDash(s string) string {
@@ -103,13 +129,35 @@ func formatLimits(low, up string) string {
 	return l + " .. " + u
 }
 
-func renderCheckHuman(w io.Writer, res *enaire.LocationCheckResult) error {
+func formatRadiusHuman(radius float64) string {
+	if radius == 0 {
+		return "exact point (0m)"
+	}
+	return "radius " + strconv.FormatFloat(radius, 'f', -1, 64) + "m"
+}
+
+func formatTriStateBool(v *bool) string {
+	if v == nil {
+		return "unknown (incomplete)"
+	}
+	if *v {
+		return "yes"
+	}
+	return "no"
+}
+
+func renderCheckHuman(ctx context.Context, w io.Writer, res *enaire.LocationCheckResult) error {
 	var buf bytes.Buffer
-	fmt.Fprintf(&buf, "ENAIRE Drones Location Check — %.6f, %.6f (radius %.0fm)\n", res.Latitude, res.Longitude, res.RadiusMeters)
-	fmt.Fprintf(&buf, "Has Restrictions: %v | Urban Notice Applicable: %v | Retrieved: %s\n",
-		res.HasRestrictions, res.UrbanNoticeApplicable, sanitizeText(res.RetrievedAt))
-	fmt.Fprintf(&buf, "Counts: restricted_zones=%d, notams=%d, avisos=%d, infrastructure_zones=%d, urban_notices=%d\n",
-		res.Counts.RestrictedZones, res.Counts.NOTAMs, res.Counts.Avisos, res.Counts.InfrastructureZones, res.Counts.UrbanNotices)
+	fmt.Fprintf(&buf, "ENAIRE Drones Location Check (5 queried layers) — %.6f, %.6f (%s)\n",
+		res.Latitude, res.Longitude, formatRadiusHuman(res.RadiusMeters))
+	fmt.Fprintf(&buf, "Check Status: %s | Restrictions in Queried Layers: %s | Urban Notice: %s | Retrieved: %s\n",
+		sanitizeText(res.CheckStatus), formatTriStateBool(res.HasRestrictions), formatTriStateBool(res.UrbanNoticeApplicable), sanitizeText(res.RetrievedAt))
+	fmt.Fprintf(&buf, "Counts: restricted_zones=%d, notams=%d (in_window=%d, schedule_unevaluated=%d, future=%d, expired=%d), avisos=%d, infrastructure_zones=%d, urban_notices=%d\n",
+		res.Counts.RestrictedZones, res.Counts.NOTAMs, res.Counts.NOTAMsInWindow, res.Counts.NOTAMsScheduleUnevaluated, res.Counts.NOTAMsFuture, res.Counts.NOTAMsExpired,
+		res.Counts.Avisos, res.Counts.InfrastructureZones, res.Counts.UrbanNotices)
+	if len(res.OmittedLayers) > 0 {
+		fmt.Fprintf(&buf, "Not Queried Here: %s\n", sanitizeText(strings.Join(res.OmittedLayers, ", ")))
+	}
 	for _, warn := range res.Warnings {
 		fmt.Fprintf(&buf, "Warning: %s\n", sanitizeText(warn))
 	}
@@ -128,13 +176,17 @@ func renderCheckHuman(w io.Writer, res *enaire.LocationCheckResult) error {
 	}
 
 	if len(res.NOTAMs) > 0 {
-		fmt.Fprintf(&buf, "\nActive NOTAMs (%d):\n", len(res.NOTAMs))
+		fmt.Fprintf(&buf, "\nPublished Intersecting NOTAMs (%d):\n", len(res.NOTAMs))
 		for _, n := range res.NOTAMs {
-			fmt.Fprintf(&buf, "  %-11s  %-4s  %-22s  %s\n",
+			fmt.Fprintf(&buf, "  %-11s  %-4s  %-30s  %-20s  %-20s  %-18s  %-18s  %s\n",
 				truncate(fallbackDash(n.NotamID), 11),
 				fallbackDash(n.FIR),
-				truncate(fallbackDash(n.FlyingLevels), 22),
-				truncate(sanitizeText(n.ItemE), 90),
+				truncate(fallbackDash(n.TemporalStatus), 30),
+				truncate(fallbackDash(n.ValidFromUTC), 20),
+				truncate(fallbackDash(n.ValidUntilUTC), 20),
+				truncate(fallbackDash(n.ItemD), 18),
+				truncate(fallbackDash(n.FlyingLevels), 18),
+				truncate(sanitizeText(n.ItemE), 70),
 			)
 		}
 	}
@@ -163,11 +215,11 @@ func renderCheckHuman(w io.Writer, res *enaire.LocationCheckResult) error {
 			if label == "" {
 				label = z.Authority
 			}
-			fmt.Fprintf(&buf, "  %-10s  %-18s  %-18s  %-16s  %s\n",
+			fmt.Fprintf(&buf, "  %-10s  %-18s  %-18s  %-18s  %s\n",
 				truncate(fallbackDash(z.Identifier), 10),
 				truncate(fallbackDash(z.TypeCode), 18),
 				truncate(fallbackDash(z.Type), 18),
-				truncate(formatLimits(z.LowerLimit, z.UpperLimit), 16),
+				truncate(formatLimits(z.LowerLimit, z.UpperLimit), 18),
 				truncate(fallbackDash(label), 50),
 			)
 		}
@@ -182,47 +234,66 @@ func renderCheckHuman(w io.Writer, res *enaire.LocationCheckResult) error {
 	}
 
 	fmt.Fprintf(&buf, "\nDisclaimer: %s\n", sanitizeText(res.Disclaimer))
-	_, err := w.Write(buf.Bytes())
-	return err
+	return writeBytesWithContext(ctx, w, buf.Bytes())
 }
 
-func renderNOTAMsHuman(w io.Writer, res *enaire.NOTAMListResult) error {
+func formatListHeader(title string, count int, total *int, observed int, partialScan, limitApplied bool) string {
+	if partialScan {
+		return fmt.Sprintf("%s — showing %d (partial scan; at least %d matching in scanned rows, upstream transfer limit reached)\n", title, count, observed)
+	}
+	tot := observed
+	if total != nil {
+		tot = *total
+	}
+	if limitApplied {
+		return fmt.Sprintf("%s — showing %d of %d matching (capped by --limit)\n", title, count, tot)
+	}
+	return fmt.Sprintf("%s — showing %d of %d matching\n", title, count, tot)
+}
+
+func renderNOTAMsHuman(ctx context.Context, w io.Writer, res *enaire.NOTAMListResult) error {
 	var buf bytes.Buffer
-	fmt.Fprintf(&buf, "ENAIRE Active UAS NOTAMs — showing %d of %d matching (truncated=%v)\n",
-		res.Count, res.TotalMatching, res.Truncated)
+	buf.WriteString(formatListHeader("ENAIRE Published UAS NOTAMs", res.Count, res.TotalMatching, res.ObservedMatching, res.PartialScan, res.LimitApplied))
 	for _, warn := range res.Warnings {
 		fmt.Fprintf(&buf, "Warning: %s\n", sanitizeText(warn))
 	}
 	if len(res.NOTAMs) == 0 {
-		fmt.Fprintln(&buf, "No NOTAMs match the current filters.")
-		_, err := w.Write(buf.Bytes())
-		return err
+		if res.PartialScan {
+			fmt.Fprintln(&buf, "No matching NOTAMs found in the scanned partial page (additional upstream records were not scanned).")
+		} else {
+			fmt.Fprintln(&buf, "No NOTAMs match the current filters.")
+		}
+		return writeBytesWithContext(ctx, w, buf.Bytes())
 	}
-	fmt.Fprintf(&buf, "%-11s  %-4s  %-20s  %-22s  %s\n", "NOTAM", "FIR", "VALID_UNTIL_UTC", "LEVELS", "SUMMARY")
+	fmt.Fprintf(&buf, "%-11s  %-4s  %-30s  %-20s  %-20s  %-18s  %-18s  %s\n", "NOTAM", "FIR", "TEMPORAL_STATUS", "START_UTC", "END_UTC", "SCHEDULE", "LEVELS", "SUMMARY")
 	for _, n := range res.NOTAMs {
-		fmt.Fprintf(&buf, "%-11s  %-4s  %-20s  %-22s  %s\n",
+		fmt.Fprintf(&buf, "%-11s  %-4s  %-30s  %-20s  %-20s  %-18s  %-18s  %s\n",
 			truncate(fallbackDash(n.NotamID), 11),
 			fallbackDash(n.FIR),
+			truncate(fallbackDash(n.TemporalStatus), 30),
+			truncate(fallbackDash(n.ValidFromUTC), 20),
 			truncate(fallbackDash(n.ValidUntilUTC), 20),
-			truncate(fallbackDash(n.FlyingLevels), 22),
-			truncate(fallbackDash(n.ItemE), 70),
+			truncate(fallbackDash(n.ItemD), 18),
+			truncate(fallbackDash(n.FlyingLevels), 18),
+			truncate(fallbackDash(n.ItemE), 60),
 		)
 	}
-	_, err := w.Write(buf.Bytes())
-	return err
+	return writeBytesWithContext(ctx, w, buf.Bytes())
 }
 
-func renderAvisosHuman(w io.Writer, res *enaire.AvisoListResult) error {
+func renderAvisosHuman(ctx context.Context, w io.Writer, res *enaire.AvisoListResult) error {
 	var buf bytes.Buffer
-	fmt.Fprintf(&buf, "ENAIRE Operational Avisos — showing %d of %d matching (truncated=%v)\n",
-		res.Count, res.TotalMatching, res.Truncated)
+	buf.WriteString(formatListHeader("ENAIRE Operational Avisos", res.Count, res.TotalMatching, res.ObservedMatching, res.PartialScan, res.LimitApplied))
 	for _, warn := range res.Warnings {
 		fmt.Fprintf(&buf, "Warning: %s\n", sanitizeText(warn))
 	}
 	if len(res.Avisos) == 0 {
-		fmt.Fprintln(&buf, "No avisos match the current filters.")
-		_, err := w.Write(buf.Bytes())
-		return err
+		if res.PartialScan {
+			fmt.Fprintln(&buf, "No matching avisos found in the scanned partial page (additional upstream records were not scanned).")
+		} else {
+			fmt.Fprintln(&buf, "No avisos match the current filters.")
+		}
+		return writeBytesWithContext(ctx, w, buf.Bytes())
 	}
 	fmt.Fprintf(&buf, "%-20s  %-28s  %s\n", "TYPE", "IDENT", "NAME / REMARKS")
 	for _, a := range res.Avisos {
@@ -236,21 +307,22 @@ func renderAvisosHuman(w io.Writer, res *enaire.AvisoListResult) error {
 			truncate(fallbackDash(desc), 75),
 		)
 	}
-	_, err := w.Write(buf.Bytes())
-	return err
+	return writeBytesWithContext(ctx, w, buf.Bytes())
 }
 
-func renderZonesHuman(w io.Writer, res *enaire.ZoneListResult) error {
+func renderZonesHuman(ctx context.Context, w io.Writer, res *enaire.ZoneListResult) error {
 	var buf bytes.Buffer
-	fmt.Fprintf(&buf, "ENAIRE Restricted UAS Zones — showing %d of %d matching (truncated=%v)\n",
-		res.Count, res.TotalMatching, res.Truncated)
+	buf.WriteString(formatListHeader("ENAIRE Restricted UAS Zones", res.Count, res.TotalMatching, res.ObservedMatching, res.PartialScan, res.LimitApplied))
 	for _, warn := range res.Warnings {
 		fmt.Fprintf(&buf, "Warning: %s\n", sanitizeText(warn))
 	}
 	if len(res.Zones) == 0 {
-		fmt.Fprintln(&buf, "No restricted zones match the current filters.")
-		_, err := w.Write(buf.Bytes())
-		return err
+		if res.PartialScan {
+			fmt.Fprintln(&buf, "No matching restricted zones found in the scanned partial page (additional upstream records were not scanned).")
+		} else {
+			fmt.Fprintln(&buf, "No restricted zones match the current filters.")
+		}
+		return writeBytesWithContext(ctx, w, buf.Bytes())
 	}
 	fmt.Fprintf(&buf, "%-10s  %-22s  %-20s  %-6s  %s\n", "IDENT", "TYPE", "VERTICAL_LIMITS", "HOURS", "NAME")
 	for _, z := range res.Zones {
@@ -262,23 +334,24 @@ func renderZonesHuman(w io.Writer, res *enaire.ZoneListResult) error {
 			truncate(fallbackDash(z.Name), 60),
 		)
 	}
-	_, err := w.Write(buf.Bytes())
-	return err
+	return writeBytesWithContext(ctx, w, buf.Bytes())
 }
 
-func renderInfraHuman(w io.Writer, res *enaire.InfraListResult) error {
+func renderInfraHuman(ctx context.Context, w io.Writer, res *enaire.InfraListResult) error {
 	var buf bytes.Buffer
-	fmt.Fprintf(&buf, "ENAIRE Infrastructure UAS Zones — showing %d of %d matching (truncated=%v)\n",
-		res.Count, res.TotalMatching, res.Truncated)
+	buf.WriteString(formatListHeader("ENAIRE Infrastructure UAS Zones", res.Count, res.TotalMatching, res.ObservedMatching, res.PartialScan, res.LimitApplied))
 	for _, warn := range res.Warnings {
 		fmt.Fprintf(&buf, "Warning: %s\n", sanitizeText(warn))
 	}
 	if len(res.InfraZones) == 0 {
-		fmt.Fprintln(&buf, "No infrastructure zones match the current filters.")
-		_, err := w.Write(buf.Bytes())
-		return err
+		if res.PartialScan {
+			fmt.Fprintln(&buf, "No matching infrastructure zones found in the scanned partial page (additional upstream records were not scanned).")
+		} else {
+			fmt.Fprintln(&buf, "No infrastructure zones match the current filters.")
+		}
+		return writeBytesWithContext(ctx, w, buf.Bytes())
 	}
-	fmt.Fprintf(&buf, "%-10s  %-18s  %-18s  %-16s  %s\n", "ID", "TYPE_CODE", "RESTRICTION", "LIMITS", "NAME / AUTHORITY")
+	fmt.Fprintf(&buf, "%-10s  %-18s  %-18s  %-18s  %s\n", "ID", "TYPE_CODE", "RESTRICTION", "LIMITS", "NAME / AUTHORITY")
 	for _, z := range res.InfraZones {
 		label := z.Name
 		if label == "" {
@@ -287,14 +360,13 @@ func renderInfraHuman(w io.Writer, res *enaire.InfraListResult) error {
 		if label == "" {
 			label = z.Authority
 		}
-		fmt.Fprintf(&buf, "%-10s  %-18s  %-18s  %-16s  %s\n",
+		fmt.Fprintf(&buf, "%-10s  %-18s  %-18s  %-18s  %s\n",
 			truncate(fallbackDash(z.Identifier), 10),
 			truncate(fallbackDash(z.TypeCode), 18),
 			truncate(fallbackDash(z.Type), 18),
-			truncate(formatLimits(z.LowerLimit, z.UpperLimit), 16),
+			truncate(formatLimits(z.LowerLimit, z.UpperLimit), 18),
 			truncate(fallbackDash(label), 50),
 		)
 	}
-	_, err := w.Write(buf.Bytes())
-	return err
+	return writeBytesWithContext(ctx, w, buf.Bytes())
 }

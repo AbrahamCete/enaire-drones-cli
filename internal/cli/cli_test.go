@@ -18,6 +18,15 @@ type errWriter struct{}
 
 func (errWriter) Write([]byte) (int, error) { return 0, errors.New("disk full") }
 
+type blockingWriter struct {
+	block <-chan struct{}
+}
+
+func (b blockingWriter) Write(p []byte) (int, error) {
+	<-b.block
+	return len(p), nil
+}
+
 func newTestApp(t *testing.T, handler http.HandlerFunc) (*App, *bytes.Buffer, *bytes.Buffer) {
 	t.Helper()
 	srv := httptest.NewServer(handler)
@@ -70,6 +79,17 @@ func TestAppHelpAndVersion(t *testing.T) {
 		}
 		if !strings.Contains(out.String(), "enaire-drones") {
 			t.Fatalf("unexpected usage: %s", out.String())
+		}
+	})
+
+	t.Run("L10 help help exits 0", func(t *testing.T) {
+		out.Reset()
+		errBuf.Reset()
+		if code := app.Run(context.Background(), []string{"help", "help"}); code != ExitOK {
+			t.Fatalf("L10: help help got exit %d, want 0; stderr=%s", code, errBuf.String())
+		}
+		if !strings.Contains(out.String(), "enaire-drones help") {
+			t.Fatalf("unexpected help help output: %s", out.String())
 		}
 	})
 
@@ -127,6 +147,28 @@ func TestAppHelpAndVersion(t *testing.T) {
 			t.Fatalf("got exit %d, want 1", code)
 		}
 	})
+
+	t.Run("M08 canceled context unblocks stalled stdout write promptly", func(t *testing.T) {
+		block := make(chan struct{})
+		defer close(block)
+		app.Stdout = blockingWriter{block: block}
+		errBuf.Reset()
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan int, 1)
+		go func() {
+			done <- app.Run(ctx, []string{"version"})
+		}()
+		time.Sleep(30 * time.Millisecond)
+		cancel()
+		select {
+		case code := <-done:
+			if code != ExitUpstream {
+				t.Fatalf("expected ExitUpstream on canceled write, got %d", code)
+			}
+		case <-time.After(500 * time.Millisecond):
+			t.Fatalf("M08: App.Run hung on blocked stdout write after context cancellation")
+		}
+	})
 }
 
 func TestAppCheckCommand(t *testing.T) {
@@ -139,7 +181,7 @@ func TestAppCheckCommand(t *testing.T) {
 						"attributes": map[string]any{
 							"OBJECTID":    3505,
 							"IDENT_TXT":   "LER163",
-							"NAME_TXT":    "PALACIO \x1b[31mREAL\x1b[0m \u202eSPOOF",
+							"NAME_TXT":    "PALACIO \x1b[31mREAL\x1b[0m \u202eSPOOF\x7f",
 							"TYPE_CODE":   "R-Restringida",
 							"WORKHR_CODE": "H24",
 							"NIVEL_INF":   "4000ft ALT",
@@ -159,23 +201,32 @@ func TestAppCheckCommand(t *testing.T) {
 		}
 	}
 
-	t.Run("negative lon without equals works in json and human", func(t *testing.T) {
+	t.Run("negative lon without equals and L13 JSON display-control escaping", func(t *testing.T) {
 		app, out, errBuf := newTestApp(t, handler)
 		code := app.Run(context.Background(), []string{"check", "--lat", "40.4168", "--lon", "-3.7038", "--radius", "1000"})
 		if code != ExitOK {
 			t.Fatalf("got exit %d, want 0; stderr=%s", code, errBuf.String())
 		}
+		// L13: Raw JSON stdout escapes BiDi/DEL while decoded JSON stays identical!
+		rawOut := out.String()
+		if strings.ContainsRune(rawOut, '\u202e') || strings.ContainsRune(rawOut, '\x7f') {
+			t.Fatalf("L13: display control rune leaked literally into JSON stdout: %q", rawOut)
+		}
 		var res enaire.LocationCheckResult
 		if err := json.Unmarshal(out.Bytes(), &res); err != nil {
-			t.Fatalf("invalid JSON: %v\n%s", err, out.String())
+			t.Fatalf("invalid JSON: %v\n%s", err, rawOut)
 		}
-		if !res.HasRestrictions || res.Counts.RestrictedZones != 1 || res.Longitude != -3.7038 {
+		if res.HasRestrictions == nil || !*res.HasRestrictions || res.Counts.RestrictedZones != 1 || res.Longitude != -3.7038 {
 			t.Fatalf("unexpected check result: %+v", res)
 		}
+		if !strings.ContainsRune(res.RestrictedZones[0].Name, '\u202e') {
+			t.Fatalf("L13: decoded JSON string should preserve original value, got %q", res.RestrictedZones[0].Name)
+		}
 
+		// L08: sub-meter radius printed accurately as 0.4m, not 0m
 		out.Reset()
 		errBuf.Reset()
-		code = app.Run(context.Background(), []string{"check", "--lat=40.4168", "--lon=-3.7038", "--radius=1000", "--human"})
+		code = app.Run(context.Background(), []string{"check", "--lat=40.4168", "--lon=-3.7038", "--radius=0.4", "--human"})
 		if code != ExitOK {
 			t.Fatalf("got exit %d, want 0; stderr=%s", code, errBuf.String())
 		}
@@ -183,20 +234,27 @@ func TestAppCheckCommand(t *testing.T) {
 		if strings.Contains(humanOut, "\x1b[") || strings.ContainsRune(humanOut, '\u202e') {
 			t.Fatalf("ANSI or BiDi leaked into --human output: %q", humanOut)
 		}
+		if !strings.Contains(humanOut, "radius 0.4m") {
+			t.Fatalf("L08: expected 'radius 0.4m' in human output, got: %s", humanOut)
+		}
 		if !strings.Contains(humanOut, "LER163") || !strings.Contains(humanOut, "PALACIO REAL SPOOF") {
 			t.Fatalf("expected sanitized zone in human output: %s", humanOut)
 		}
 	})
 
-	t.Run("invalid check arguments return exit 2", func(t *testing.T) {
+	t.Run("M05 L03 L04 invalid check arguments return exit 2", func(t *testing.T) {
 		badCases := [][]string{
 			{"check"},
 			{"check", "--lat", "40.4168"},
 			{"check", "--lon", "-3.7038"},
 			{"check", "--lat", "95", "--lon", "-3.7"},
-			{"check", "--lat", "40", "--lon", "-3.7", "--radius", "-5"},
+			{"check", "--lat", "90.000000000000001", "--lon", "-3.7"},
+			{"check", "--lat", "40", "--lon", "-3.7", "--radius", "-1e-999"},
+			{"check", "--lat", "0x1.4p5", "--lon", "-3.7"},
+			{"check", "--lat", "9_0", "--lon", "-3.7"},
+			{"check", "--lat=", "--lat", "41", "--lon", "-3.7"},
+			{"check", "--lat", "", "--lat", "41", "--lon", "-3.7"},
 			{"check", "--lat", "NaN", "--lon", "-3.7"},
-			{"check", "--lat", "", "--lon", "-3.7"},
 			{"check", "--lat", "40", "--lon", "--human"},
 			{"check", "--lat", "40", "--lon", "-3.7", "--timeout", "0s"},
 			{"check", "--lat", "40", "--lon", "-3.7", "extra"},
@@ -216,7 +274,18 @@ func TestAppListCommands(t *testing.T) {
 		case enaire.LayerNOTAMs:
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"features": []map[string]any{
-					{"attributes": map[string]any{"OBJECTID": 1, "notamId": "V0001/26", "fir": "LECM", "itemE": "TEST UAS ACTIVITY", "FLYING_LEVELS_DESC": "SFC / 120M AGL"}},
+					{
+						"attributes": map[string]any{
+							"OBJECTID":           1,
+							"notamId":            "V59700/26",
+							"fir":                "LECM",
+							"itemB":              1825237800000, // 2027-11-03 (future)
+							"itemC":              1827916200000,
+							"itemD":              "WED FRI 1030-1400",
+							"itemE":              "FUTURE UAS EXERCISE",
+							"FLYING_LEVELS_DESC": "SFC / 120M AGL",
+						},
+					},
 				},
 			})
 		case enaire.LayerAvisos:
@@ -243,9 +312,36 @@ func TestAppListCommands(t *testing.T) {
 		}
 	}
 
+	t.Run("H02 notams --human labels Published and prints start/end/schedule", func(t *testing.T) {
+		app, out, errBuf := newTestApp(t, handler)
+		if code := app.Run(context.Background(), []string{"notams", "--fir", "LECM", "--human"}); code != ExitOK {
+			t.Fatalf("got exit %d, want 0; stderr=%s", code, errBuf.String())
+		}
+		txt := out.String()
+		if strings.Contains(txt, "Active UAS NOTAMs") {
+			t.Fatalf("H02: must not call future NOTAMs Active: %s", txt)
+		}
+		if !strings.Contains(txt, "Published UAS NOTAMs") || !strings.Contains(txt, "future") || !strings.Contains(txt, "WED FRI") {
+			t.Fatalf("H02: expected Published header, future status, and itemD schedule: %s", txt)
+		}
+	})
+
+	t.Run("H04 partial infra empty search does not falsely say no zones match", func(t *testing.T) {
+		app, out, errBuf := newTestApp(t, handler)
+		if code := app.Run(context.Background(), []string{"infra", "--search", "NONEXISTENT", "--human"}); code != ExitOK {
+			t.Fatalf("got exit %d, want 0; stderr=%s", code, errBuf.String())
+		}
+		txt := out.String()
+		if strings.Contains(txt, "No infrastructure zones match the current filters.") {
+			t.Fatalf("H04: partial scan must not emit global no-match claim: %s", txt)
+		}
+		if !strings.Contains(txt, "partial") {
+			t.Fatalf("H04: expected partial-page diagnostic: %s", txt)
+		}
+	})
+
 	okCases := [][]string{
 		{"notams", "--fir", "LECM", "--limit", "5"},
-		{"notams", "--fir", "LECM", "--human"},
 		{"avisos", "--search", "alalpardo"},
 		{"avisos", "--human"},
 		{"zonas", "--type", "R-Restringida"},
@@ -263,17 +359,23 @@ func TestAppListCommands(t *testing.T) {
 		}
 	}
 
-	// Partial spatial flags rejected with ExitUsage
-	badSpatial := [][]string{
+	// L03, L04, L02, M05 regressions on list commands
+	badListArgs := [][]string{
 		{"notams", "--lat", "40.4"},
 		{"avisos", "--lon", "-3.7"},
 		{"zonas", "--radius", "500"},
 		{"infra", "--limit", "-1"},
+		{"notams", "--limit", "010"},
+		{"notams", "--limit", "0x10"},
+		{"notams", "--fir=", "--fir=LECM"},
+		{"notams", "--search=", "--search=ABC"},
+		{"notams", "--fir", "LE\u017fM"},
+		{"notams", "--lat", "40", "--lon", "-3", "--radius", "-1e-999"},
 	}
-	for _, args := range badSpatial {
-		app, _, _ := newTestApp(t, handler)
+	for _, args := range badListArgs {
+		app, _, errBuf := newTestApp(t, handler)
 		if code := app.Run(context.Background(), args); code != ExitUsage {
-			t.Fatalf("args %v: got exit %d, want 2", args, code)
+			t.Fatalf("args %v: got exit %d, want 2 (stderr=%s)", args, code, errBuf.String())
 		}
 	}
 }

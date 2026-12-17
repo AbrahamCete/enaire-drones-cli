@@ -77,6 +77,11 @@ type readEvent struct {
 	err      error
 }
 
+type queuedWrite struct {
+	payload []byte
+	onDone  func()
+}
+
 type inflightEntry struct {
 	token          uint64
 	cancel         context.CancelFunc
@@ -137,41 +142,65 @@ func serveStdio(ctx context.Context, client *enaire.Client, version string, stdi
 		return fatalWriteErr
 	}
 
-	outCh := make(chan []byte, writerQueueCapacity)
+	outCh := make(chan queuedWrite, writerQueueCapacity)
 	writerDone := make(chan struct{})
 	go func() {
 		defer close(writerDone)
-		for payload := range outCh {
-			if _, err := stdout.Write(payload); err != nil {
+		for item := range outCh {
+			_, err := stdout.Write(item.payload)
+			if item.onDone != nil {
+				item.onDone()
+			}
+			if err != nil {
 				setWriteErr(err)
 				sessionCancel()
-				return
+				// Drain any already-queued callbacks cleanly so reservations never leak (L06).
+				for {
+					select {
+					case rem, ok := <-outCh:
+						if !ok {
+							return
+						}
+						if rem.onDone != nil {
+							rem.onDone()
+						}
+					default:
+						return
+					}
+				}
 			}
 		}
 	}()
 
-	send := func(resp rpcResponse) error {
+	// sendWithCallback enqueues resp to the sole writer goroutine.
+	// Returns (queued, err). When queued is true, the writer goroutine owns calling onDone (L06).
+	sendWithCallback := func(resp rpcResponse, onDone func()) (bool, error) {
 		if err := getWriteErr(); err != nil {
-			return err
+			return false, err
 		}
 		var buf bytes.Buffer
 		enc := json.NewEncoder(&buf)
 		enc.SetEscapeHTML(false)
 		if err := enc.Encode(resp); err != nil {
-			return err
+			return false, err
 		}
-		payload := buf.Bytes()
+		item := queuedWrite{payload: buf.Bytes(), onDone: onDone}
 		select {
-		case outCh <- payload:
-			return nil
+		case outCh <- item:
+			return true, nil
 		case <-writerDone:
 			if err := getWriteErr(); err != nil {
-				return err
+				return false, err
 			}
-			return io.ErrClosedPipe
+			return false, io.ErrClosedPipe
 		case <-sessionCtx.Done():
-			return getWriteErr()
+			return false, getWriteErr()
 		}
+	}
+
+	send := func(resp rpcResponse) error {
+		_, err := sendWithCallback(resp, nil)
+		return err
 	}
 
 	events := make(chan readEvent, 1)
@@ -184,18 +213,24 @@ func serveStdio(ctx context.Context, client *enaire.Client, version string, stdi
 	var wg sync.WaitGroup
 	initialized := false
 
-	waitWorkers := func(drain time.Duration) {
+	waitWorkersUntil := func(deadline time.Time, hasBudget bool) {
 		done := make(chan struct{})
 		go func() {
 			wg.Wait()
 			close(done)
 		}()
-		if drain <= 0 {
+		if !hasBudget {
 			sessionCancel()
 			<-done
 			return
 		}
-		timer := time.NewTimer(drain)
+		rem := time.Until(deadline)
+		if rem <= 0 {
+			sessionCancel()
+			<-done
+			return
+		}
+		timer := time.NewTimer(rem)
 		defer timer.Stop()
 		select {
 		case <-done:
@@ -208,16 +243,48 @@ func serveStdio(ctx context.Context, client *enaire.Client, version string, stdi
 		}
 	}
 
+	// M03: Apply a single bounded EOF drain budget across BOTH workers AND final stdout writerDone,
+	// reporting delivery failure if queued bytes cannot flush in time while preserving prompt SIGTERM exit.
 	shutdown := func(drain time.Duration) error {
-		waitWorkers(drain)
+		hasBudget := drain > 0 && ctx.Err() == nil
+		var deadline time.Time
+		if hasBudget {
+			deadline = time.Now().Add(drain)
+		}
+		waitWorkersUntil(deadline, hasBudget)
 		close(outCh)
-		if drain > 0 && sessionCtx.Err() == nil {
-			select {
-			case <-writerDone:
-				return getWriteErr()
-			case <-ctx.Done():
+
+		if hasBudget && sessionCtx.Err() == nil {
+			rem := time.Until(deadline)
+			if rem > 0 {
+				timer := time.NewTimer(rem)
+				defer timer.Stop()
+				select {
+				case <-writerDone:
+					return getWriteErr()
+				case <-ctx.Done():
+					// Prompt SIGTERM fallback below.
+				case <-timer.C:
+					sessionCancel()
+					if err := getWriteErr(); err != nil {
+						return err
+					}
+					return errors.New("EOF drain timed out waiting for stdout writer to flush")
+				}
+			} else {
+				select {
+				case <-writerDone:
+					return getWriteErr()
+				default:
+					sessionCancel()
+					if err := getWriteErr(); err != nil {
+						return err
+					}
+					return errors.New("EOF drain timed out waiting for stdout writer to flush")
+				}
 			}
 		}
+
 		timer := time.NewTimer(opts.writeShutdownTimeout)
 		defer timer.Stop()
 		select {
@@ -291,28 +358,24 @@ func serveStdio(ctx context.Context, client *enaire.Client, version string, stdi
 			continue
 		}
 
-		raw, err := parseObjectNoDuplicateKeys(trimmed)
-		if err != nil {
-			if err := send(rpcResponse{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: &rpcError{Code: -32600, Message: "invalid request: " + err.Error()}}); err != nil {
+		// M04: Single-pass O(N) streaming validation of depth and duplicate keys across the entire
+		// JSON frame while checking sessionCtx cancellation periodically.
+		if err := validateJSONStructure(sessionCtx, trimmed, maxJSONValidationDepth); err != nil {
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				return shutdown(0)
+			}
+			if serr := send(rpcResponse{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: &rpcError{Code: -32600, Message: "invalid request: " + err.Error()}}); serr != nil {
 				if werr := shutdown(0); werr != nil {
 					return werr
 				}
-				return err
+				return serr
 			}
 			continue
 		}
-		var extErr error
-		for k, v := range raw {
-			if k == "jsonrpc" || k == "method" || k == "id" || k == "params" {
-				continue
-			}
-			if err := validateNoDuplicateKeysRecursive(v, 0); err != nil {
-				extErr = err
-				break
-			}
-		}
-		if extErr != nil {
-			if err := send(rpcResponse{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: &rpcError{Code: -32600, Message: "invalid request: " + extErr.Error()}}); err != nil {
+
+		raw, err := parseShallowObject(trimmed)
+		if err != nil {
+			if err := send(rpcResponse{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: &rpcError{Code: -32600, Message: "invalid request: " + err.Error()}}); err != nil {
 				if werr := shutdown(0); werr != nil {
 					return werr
 				}
@@ -384,17 +447,6 @@ func serveStdio(ctx context.Context, client *enaire.Client, version string, stdi
 		}
 
 		params, hasParams := raw["params"]
-		if hasParams {
-			if err := validateNoDuplicateKeysRecursive(params, 0); err != nil {
-				if serr := send(rpcResponse{JSONRPC: "2.0", ID: idRaw, Error: &rpcError{Code: -32602, Message: "invalid params: " + err.Error()}}); serr != nil {
-					if werr := shutdown(0); werr != nil {
-						return werr
-					}
-					return serr
-				}
-				continue
-			}
-		}
 
 		switch method {
 		case "initialize":
@@ -518,16 +570,26 @@ func serveStdio(ctx context.Context, client *enaire.Client, version string, stdi
 			idCopy := append(json.RawMessage(nil), idRaw...)
 			paramsCopy := append(json.RawMessage(nil), params...)
 
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				defer func() {
-					cancel()
+			var releaseOnce sync.Once
+			releaseID := func() {
+				releaseOnce.Do(func() {
 					inflightMu.Lock()
 					if cur, exists := inflight[idKey]; exists && cur.token == tok {
 						delete(inflight, idKey)
 					}
 					inflightMu.Unlock()
+				})
+			}
+
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				handedToWriter := false
+				defer func() {
+					cancel()
+					if !handedToWriter {
+						releaseID()
+					}
 				}()
 
 				select {
@@ -535,12 +597,13 @@ func serveStdio(ctx context.Context, client *enaire.Client, version string, stdi
 					defer func() { <-sem }()
 				case <-reqCtx.Done():
 					if !clientCanceled.Load() && sessionCtx.Err() == nil && errors.Is(reqCtx.Err(), context.DeadlineExceeded) {
-						_ = send(toolJSONResponse(idCopy, map[string]any{
+						queued, _ := sendWithCallback(toolJSONResponse(idCopy, map[string]any{
 							"error": map[string]any{
 								"code":    "timeout",
 								"message": "tool call timed out waiting for execution slot",
 							},
-						}, true))
+						}, true), releaseID)
+						handedToWriter = queued
 					}
 					return
 				}
@@ -550,18 +613,21 @@ func serveStdio(ctx context.Context, client *enaire.Client, version string, stdi
 					return
 				}
 				if errors.Is(reqCtx.Err(), context.DeadlineExceeded) {
-					_ = send(toolJSONResponse(idCopy, map[string]any{
+					queued, _ := sendWithCallback(toolJSONResponse(idCopy, map[string]any{
 						"error": map[string]any{
 							"code":    "timeout",
 							"message": "tool call timed out",
 						},
-					}, true))
+					}, true), releaseID)
+					handedToWriter = queued
 					return
 				}
 				if reqCtx.Err() != nil {
 					return
 				}
-				_ = send(resp)
+				// L06: Keep active in-flight ID reserved until the sole writer writes or drops the reply.
+				queued, _ := sendWithCallback(resp, releaseID)
+				handedToWriter = queued
 			}()
 
 		default:
@@ -656,6 +722,110 @@ func isJSONWhitespace(c byte) bool {
 	return c == ' ' || c == '\t' || c == '\r' || c == '\n'
 }
 
+// validateJSONStructure performs a single-pass O(N) streaming token walk to enforce max depth
+// and reject duplicate object keys at every nesting level without copying subtrees (M04).
+// Periodically observes ctx cancellation so SIGTERM interrupts validation of large frames promptly.
+func validateJSONStructure(ctx context.Context, raw []byte, maxDepth int) error {
+	type frame struct {
+		isObj        bool
+		expectingKey bool
+		keys         map[string]struct{}
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	stack := make([]frame, 0, 16)
+	tokens := 0
+
+	for {
+		if tokens&255 == 0 {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		}
+		tokens++
+
+		tok, err := dec.Token()
+		if errors.Is(err, io.EOF) {
+			if len(stack) != 0 {
+				return errors.New("unterminated JSON container")
+			}
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+
+		if d, ok := tok.(json.Delim); ok {
+			switch d {
+			case '{':
+				if len(stack) > 0 && stack[len(stack)-1].isObj {
+					if stack[len(stack)-1].expectingKey {
+						return errors.New("expected string key")
+					}
+					stack[len(stack)-1].expectingKey = true
+				}
+				if len(stack) > maxDepth {
+					return errors.New("JSON nesting depth exceeded")
+				}
+				stack = append(stack, frame{isObj: true, expectingKey: true, keys: make(map[string]struct{})})
+			case '[':
+				if len(stack) > 0 && stack[len(stack)-1].isObj {
+					if stack[len(stack)-1].expectingKey {
+						return errors.New("expected string key")
+					}
+					stack[len(stack)-1].expectingKey = true
+				}
+				if len(stack) > maxDepth {
+					return errors.New("JSON nesting depth exceeded")
+				}
+				stack = append(stack, frame{isObj: false})
+			case '}':
+				if len(stack) == 0 || !stack[len(stack)-1].isObj {
+					return errors.New("unexpected closing brace")
+				}
+				stack = stack[:len(stack)-1]
+			case ']':
+				if len(stack) == 0 || stack[len(stack)-1].isObj {
+					return errors.New("unexpected closing bracket")
+				}
+				stack = stack[:len(stack)-1]
+			}
+			continue
+		}
+
+		if len(stack) > 0 && stack[len(stack)-1].isObj {
+			top := &stack[len(stack)-1]
+			if top.expectingKey {
+				key, ok := tok.(string)
+				if !ok {
+					return errors.New("expected string key")
+				}
+				if _, dup := top.keys[key]; dup {
+					return fmt.Errorf("duplicate key %q", key)
+				}
+				top.keys[key] = struct{}{}
+				top.expectingKey = false
+			} else {
+				top.expectingKey = true
+			}
+		}
+	}
+}
+
+// parseShallowObject decodes a single already-validated JSON object into top-level raw fields.
+func parseShallowObject(raw []byte) (map[string]json.RawMessage, error) {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		return nil, err
+	}
+	if fields == nil {
+		return nil, errors.New("expected JSON object")
+	}
+	return fields, nil
+}
+
+// canonicalRequestID canonicalizes MCP JSON-RPC request IDs (string or exact integer) using
+// bounded exact-integral parsing so 42e0 / 43.0 / 14.0 match 42 / 43 / 14 (L05).
 func canonicalRequestID(raw json.RawMessage) (string, bool) {
 	trimmed := trimJSONWhitespace(raw)
 	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
@@ -669,10 +839,7 @@ func canonicalRequestID(raw json.RawMessage) (string, bool) {
 		return "s:" + s, true
 	}
 	if (trimmed[0] >= '0' && trimmed[0] <= '9') || trimmed[0] == '-' {
-		if bytes.ContainsAny(trimmed, ".eE") {
-			return "", false
-		}
-		n, err := strconv.ParseInt(string(trimmed), 10, 64)
+		n, err := enaire.ParseExactJSONInt64(trimmed)
 		if err != nil {
 			return "", false
 		}
@@ -686,7 +853,7 @@ func parseCancelledNotificationParams(raw json.RawMessage) (string, bool) {
 	if len(trimmed) == 0 || trimmed[0] != '{' {
 		return "", false
 	}
-	fields, err := parseObjectNoDuplicateKeys(trimmed)
+	fields, err := parseShallowObject(trimmed)
 	if err != nil {
 		return "", false
 	}
@@ -720,107 +887,22 @@ func parseCancelledNotificationParams(raw json.RawMessage) (string, bool) {
 	return canonicalRequestID(reqIDRaw)
 }
 
-func parseObjectNoDuplicateKeys(raw []byte) (map[string]json.RawMessage, error) {
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	tok, err := dec.Token()
-	if err != nil {
-		return nil, err
-	}
-	if delim, ok := tok.(json.Delim); !ok || delim != '{' {
-		return nil, errors.New("expected JSON object")
-	}
-	fields := make(map[string]json.RawMessage)
-	for dec.More() {
-		keyTok, err := dec.Token()
-		if err != nil {
-			return nil, err
-		}
-		key, ok := keyTok.(string)
-		if !ok {
-			return nil, errors.New("expected string key")
-		}
-		if _, exists := fields[key]; exists {
-			return nil, fmt.Errorf("duplicate key %q", key)
-		}
-		var val json.RawMessage
-		if err := dec.Decode(&val); err != nil {
-			return nil, err
-		}
-		fields[key] = val
-	}
-	endTok, err := dec.Token()
-	if err != nil {
-		return nil, err
-	}
-	if delim, ok := endTok.(json.Delim); !ok || delim != '}' {
-		return nil, errors.New("unterminated JSON object")
-	}
-	var trailing any
-	if err := dec.Decode(&trailing); err != io.EOF {
-		return nil, errors.New("unexpected trailing tokens")
-	}
-	return fields, nil
-}
-
-func validateNoDuplicateKeysRecursive(raw []byte, depth int) error {
-	if depth > maxJSONValidationDepth {
-		return errors.New("JSON nesting depth exceeded")
-	}
-	trimmed := trimJSONWhitespace(raw)
-	if len(trimmed) == 0 {
-		return errors.New("empty JSON value")
-	}
-	switch trimmed[0] {
-	case '{':
-		fields, err := parseObjectNoDuplicateKeys(trimmed)
-		if err != nil {
-			return err
-		}
-		for _, v := range fields {
-			if err := validateNoDuplicateKeysRecursive(v, depth+1); err != nil {
-				return err
-			}
-		}
-		return nil
-	case '[':
-		var elems []json.RawMessage
-		if err := json.Unmarshal(trimmed, &elems); err != nil {
-			return err
-		}
-		for _, el := range elems {
-			if err := validateNoDuplicateKeysRecursive(el, depth+1); err != nil {
-				return err
-			}
-		}
-		return nil
-	default:
-		if !json.Valid(trimmed) {
-			return errors.New("invalid JSON value")
-		}
-		return nil
-	}
-}
-
 func validateMetaObject(raw json.RawMessage) error {
 	trimmed := trimJSONWhitespace(raw)
 	if len(trimmed) == 0 || trimmed[0] != '{' {
 		return errors.New("_meta must be a JSON object")
 	}
-	fields, err := parseObjectNoDuplicateKeys(trimmed)
+	fields, err := parseShallowObject(trimmed)
 	if err != nil {
 		return err
 	}
-	for k, v := range fields {
-		if err := validateNoDuplicateKeysRecursive(v, 1); err != nil {
-			return err
-		}
-		if k == "progressToken" && !isValidProgressToken(v) {
-			return errors.New("_meta.progressToken must be a string or number")
-		}
+	if pt, ok := fields["progressToken"]; ok && !isValidProgressToken(pt) {
+		return errors.New("_meta.progressToken must be a string or integer")
 	}
 	return nil
 }
 
+// isValidProgressToken matches the MCP 2024-11-05 & 2025-06-18 JSON schemas (string | integer) (L05).
 func isValidProgressToken(raw json.RawMessage) bool {
 	tv := trimJSONWhitespace(raw)
 	if len(tv) == 0 {
@@ -831,7 +913,8 @@ func isValidProgressToken(raw json.RawMessage) bool {
 		return json.Unmarshal(tv, &s) == nil
 	}
 	if (tv[0] >= '0' && tv[0] <= '9') || tv[0] == '-' {
-		return json.Valid(tv)
+		_, err := enaire.ParseExactJSONInt64(tv)
+		return err == nil
 	}
 	return false
 }
@@ -841,7 +924,7 @@ func validateEmptyObjectParams(raw json.RawMessage) error {
 	if len(trimmed) == 0 || trimmed[0] != '{' {
 		return errors.New("params must be a JSON object")
 	}
-	fields, err := parseObjectNoDuplicateKeys(trimmed)
+	fields, err := parseShallowObject(trimmed)
 	if err != nil {
 		return err
 	}
@@ -861,7 +944,7 @@ func validateToolsListParams(raw json.RawMessage) error {
 	if len(trimmed) == 0 || trimmed[0] != '{' {
 		return errors.New("params must be a JSON object")
 	}
-	fields, err := parseObjectNoDuplicateKeys(trimmed)
+	fields, err := parseShallowObject(trimmed)
 	if err != nil {
 		return err
 	}
@@ -895,7 +978,7 @@ func handleInitialize(id json.RawMessage, version string, rawParams json.RawMess
 	if len(trimmed) == 0 || trimmed[0] != '{' {
 		return rpcResponse{JSONRPC: "2.0", ID: id, Error: &rpcError{Code: -32602, Message: "invalid initialize params: expected JSON object"}}, false
 	}
-	fields, err := parseObjectNoDuplicateKeys(trimmed)
+	fields, err := parseShallowObject(trimmed)
 	if err != nil {
 		return rpcResponse{JSONRPC: "2.0", ID: id, Error: &rpcError{Code: -32602, Message: "invalid initialize params: " + err.Error()}}, false
 	}
@@ -914,18 +997,12 @@ func handleInitialize(id json.RawMessage, version string, rawParams json.RawMess
 	if !okCaps || len(trimmedCaps) == 0 || trimmedCaps[0] != '{' {
 		return rpcResponse{JSONRPC: "2.0", ID: id, Error: &rpcError{Code: -32602, Message: "invalid initialize params: capabilities must be a JSON object"}}, false
 	}
-	if err := validateNoDuplicateKeysRecursive(trimmedCaps, 0); err != nil {
-		return rpcResponse{JSONRPC: "2.0", ID: id, Error: &rpcError{Code: -32602, Message: "invalid initialize params: capabilities: " + err.Error()}}, false
-	}
 	rawClient, okClient := fields["clientInfo"]
 	trimmedClient := trimJSONWhitespace(rawClient)
 	if !okClient || len(trimmedClient) == 0 || trimmedClient[0] != '{' {
 		return rpcResponse{JSONRPC: "2.0", ID: id, Error: &rpcError{Code: -32602, Message: "invalid initialize params: clientInfo must be a JSON object"}}, false
 	}
-	if err := validateNoDuplicateKeysRecursive(trimmedClient, 0); err != nil {
-		return rpcResponse{JSONRPC: "2.0", ID: id, Error: &rpcError{Code: -32602, Message: "invalid initialize params: clientInfo: " + err.Error()}}, false
-	}
-	clientFields, err := parseObjectNoDuplicateKeys(trimmedClient)
+	clientFields, err := parseShallowObject(trimmedClient)
 	if err != nil {
 		return rpcResponse{JSONRPC: "2.0", ID: id, Error: &rpcError{Code: -32602, Message: "invalid initialize params: clientInfo: " + err.Error()}}, false
 	}
@@ -966,12 +1043,12 @@ func listTools() []toolDefinition {
 			"lon":    map[string]any{"type": "number", "minimum": -180, "maximum": 180, "description": "Optional WGS84 longitude (must be provided together with lat)."},
 			"radius": map[string]any{"type": "number", "minimum": 0, "maximum": enaire.MaxRadiusMeters, "description": "Optional buffer radius in meters around (lat, lon); requires lat and lon (default 0 = exact point)."},
 			"search": map[string]any{"type": "string", "description": "Optional accent-insensitive free-text filter."},
-			"limit":  map[string]any{"type": "integer", "minimum": 0, "maximum": enaire.MaxLimit, "description": "Maximum records to return (default 50; 0 uses ArcGIS server page default)."},
+			"limit":  map[string]any{"type": "integer", "minimum": 0, "maximum": enaire.MaxLimit, "description": "Maximum records to return (default 50; 0 returns all scanned records within bounded pagination)."},
 		}
 	}
 
 	notamProps := optionalSpatialProps()
-	notamProps["fir"] = map[string]any{"type": "string", "pattern": `^[A-Za-z]{4}$`, "description": "Optional 4-letter ICAO FIR filter (e.g. LECM, LECB, GCCC)."}
+	notamProps["fir"] = map[string]any{"type": "string", "pattern": `^[A-Za-z]{4}$`, "description": "Optional 4-letter ASCII ICAO FIR filter (e.g. LECM, LECB, GCCC)."}
 
 	zoneProps := optionalSpatialProps()
 	zoneProps["type"] = map[string]any{"type": "string", "description": "Optional zone type filter (e.g. R-Restringida, P-Prohibida, TRA, TSA, ENR_5_5)."}
@@ -979,7 +1056,7 @@ func listTools() []toolDefinition {
 	return []toolDefinition{
 		{
 			Name:        "enaire_check_location",
-			Description: "Query all 5 verified ENAIRE Drones ArcGIS REST layers (active NOTAMs, operational avisos, restricted UAS zones, infrastructure zones, and general urban notices) intersecting a WGS84 coordinate and optional meter radius. Informational only; does NOT constitute legal flight clearance.",
+			Description: "Query five verified ENAIRE Drones ArcGIS REST layers (published UAS NOTAMs, operational avisos, restricted UAS zones, infrastructure zones, and general urban notices) intersecting a WGS84 coordinate and optional meter radius. Informational only; omits aerodrome CTR/ATZ, aeromodelling, RVF, ENP, and AESA checks and does NOT constitute flight clearance.",
 			InputSchema: map[string]any{
 				"type":                 "object",
 				"additionalProperties": false,
@@ -994,7 +1071,7 @@ func listTools() []toolDefinition {
 		},
 		{
 			Name:        "enaire_list_notams",
-			Description: "List active Spanish UAS NOTAMs from ENAIRE (NOTAM_UAS_APP_V3/MapServer/1) with dual UTC and Europe/Madrid validity timestamps and vertical limits.",
+			Description: "List published Spanish UAS NOTAMs from ENAIRE (NOTAM_UAS_APP_V3/MapServer/1) with temporal status (in_window, in_window_schedule_unevaluated, future, expired), UTC/Europe/Madrid validity timestamps, item D schedule, and vertical limits.",
 			InputSchema: map[string]any{
 				"type":                 "object",
 				"additionalProperties": false,
@@ -1024,7 +1101,7 @@ func listTools() []toolDefinition {
 		},
 		{
 			Name:        "enaire_list_infra",
-			Description: "List infrastructure UAS geographic zones (ADIF, energy, telecoms, critical facilities) from ENAIRE (Drones_ZG_Infra_V0/MapServer/11). Pass lat/lon for complete local coverage because nationwide queries hit ArcGIS transfer limits.",
+			Description: "List infrastructure UAS geographic zones (ADIF, energy, telecoms, critical facilities) from ENAIRE (Drones_ZG_Infra_V0/MapServer/11). Filtered queries paginate deterministically within bounded page limits; partial scans report partial_scan=true and observed_matching.",
 			InputSchema: map[string]any{
 				"type":                 "object",
 				"additionalProperties": false,
@@ -1043,7 +1120,7 @@ func parseStrictArgs(raw json.RawMessage, allowed map[string]bool) (map[string]j
 	if trimmed[0] != '{' {
 		return nil, errors.New("arguments must be a JSON object")
 	}
-	fields, err := parseObjectNoDuplicateKeys(trimmed)
+	fields, err := parseShallowObject(trimmed)
 	if err != nil {
 		return nil, err
 	}
@@ -1070,11 +1147,15 @@ func decodeString(raw json.RawMessage, name string) (string, error) {
 	return s, nil
 }
 
-func decodeFloat(raw json.RawMessage, name string) (float64, error) {
+// decodeDecimalInRange validates exact decimal bounds and nonzero underflow BEFORE float64 conversion (M05).
+func decodeDecimalInRange(raw json.RawMessage, minVal, maxVal int64, name string) (float64, error) {
 	trimmed := trimJSONWhitespace(raw)
-	v, err := enaire.ParseExactJSONFloat64(trimmed)
-	if err != nil {
+	if len(trimmed) == 0 || trimmed[0] == '"' {
 		return 0, fmt.Errorf("argument %q must be a finite number", name)
+	}
+	v, err := enaire.ParseStrictDecimalInRange(string(trimmed), false, minVal, maxVal, name)
+	if err != nil {
+		return 0, err
 	}
 	return v, nil
 }
@@ -1105,26 +1186,22 @@ func decodeOptionalSpatial(fields map[string]json.RawMessage) (*enaire.SpatialQu
 		}
 		return nil, nil
 	}
-	lat, err := decodeFloat(latRaw, "lat")
+	lat, err := decodeDecimalInRange(latRaw, -90, 90, "lat")
 	if err != nil {
 		return nil, err
 	}
-	lon, err := decodeFloat(lonRaw, "lon")
+	lon, err := decodeDecimalInRange(lonRaw, -180, 180, "lon")
 	if err != nil {
 		return nil, err
 	}
 	rad := 0.0
 	if hasRad {
-		rad, err = decodeFloat(radRaw, "radius")
+		rad, err = decodeDecimalInRange(radRaw, 0, int64(enaire.MaxRadiusMeters), "radius")
 		if err != nil {
 			return nil, err
 		}
 	}
-	sp := &enaire.SpatialQuery{Lat: lat, Lon: lon, RadiusMeters: rad}
-	if err := enaire.ValidateSpatialQuery(sp); err != nil {
-		return nil, err
-	}
-	return sp, nil
+	return &enaire.SpatialQuery{Lat: lat, Lon: lon, RadiusMeters: rad}, nil
 }
 
 func invalidParamsError(id json.RawMessage, msg string) rpcResponse {
@@ -1150,6 +1227,15 @@ func mapDomainError(id json.RawMessage, err error) rpcResponse {
 	var valErr *enaire.ValidationError
 	if errors.As(err, &valErr) {
 		return invalidParamsError(id, valErr.Message)
+	}
+	// M02: Classify transport/client context deadlines as structured timeout tool errors.
+	if errors.Is(err, context.DeadlineExceeded) {
+		return toolJSONResponse(id, map[string]any{
+			"error": map[string]any{
+				"code":    "timeout",
+				"message": "request timed out",
+			},
+		}, true)
 	}
 	var nfErr *enaire.NotFoundError
 	if errors.As(err, &nfErr) {
@@ -1188,7 +1274,7 @@ func handleToolCall(ctx context.Context, client *enaire.Client, id json.RawMessa
 	if len(trimmed) == 0 || trimmed[0] != '{' {
 		return rpcResponse{JSONRPC: "2.0", ID: id, Error: &rpcError{Code: -32602, Message: "invalid tools/call params: expected JSON object"}}
 	}
-	topFields, err := parseObjectNoDuplicateKeys(trimmed)
+	topFields, err := parseShallowObject(trimmed)
 	if err != nil {
 		return rpcResponse{JSONRPC: "2.0", ID: id, Error: &rpcError{Code: -32602, Message: "invalid tools/call params: " + err.Error()}}
 	}
@@ -1221,26 +1307,20 @@ func handleToolCall(ctx context.Context, client *enaire.Client, id json.RawMessa
 		if !okLat || !okLon {
 			return invalidParamsError(id, "lat and lon are required")
 		}
-		lat, err := decodeFloat(latRaw, "lat")
+		lat, err := decodeDecimalInRange(latRaw, -90, 90, "lat")
 		if err != nil {
 			return invalidParamsError(id, err.Error())
 		}
-		lon, err := decodeFloat(lonRaw, "lon")
+		lon, err := decodeDecimalInRange(lonRaw, -180, 180, "lon")
 		if err != nil {
 			return invalidParamsError(id, err.Error())
 		}
 		rad := 0.0
 		if r, ok := fields["radius"]; ok {
-			rad, err = decodeFloat(r, "radius")
+			rad, err = decodeDecimalInRange(r, 0, int64(enaire.MaxRadiusMeters), "radius")
 			if err != nil {
 				return invalidParamsError(id, err.Error())
 			}
-		}
-		if err := enaire.ValidateCoordinates(lat, lon); err != nil {
-			return mapDomainError(id, err)
-		}
-		if err := enaire.ValidateRadius(rad); err != nil {
-			return mapDomainError(id, err)
 		}
 		res, err := client.CheckLocation(ctx, lat, lon, rad)
 		if err != nil {
@@ -1263,7 +1343,8 @@ func handleToolCall(ctx context.Context, client *enaire.Client, id json.RawMessa
 			if err != nil {
 				return invalidParamsError(id, err.Error())
 			}
-			if _, err := enaire.ValidateFIR(opts.FIR); err != nil {
+			// L02: Match schema ^[A-Za-z]{4}$ strictly (ASCII letters, no whitespace).
+			if _, err := enaire.ValidateFIRStrict(opts.FIR); err != nil {
 				return mapDomainError(id, err)
 			}
 		}

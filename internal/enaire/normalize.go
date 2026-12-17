@@ -62,18 +62,34 @@ func ValidateSpatialQuery(sp *SpatialQuery) error {
 	return ValidateRadius(sp.RadiusMeters)
 }
 
-// ValidateFIR validates and normalizes a 4-letter ICAO FIR code (e.g. LECM, LECB, GCCC).
+// ValidateFIR validates strictly 4 ASCII letters BEFORE ASCII case conversion (L02).
+// Rejects Unicode lookalikes such as "LEſM" or "LECı".
 func ValidateFIR(raw string) (string, error) {
-	trimmed := strings.ToUpper(strings.TrimSpace(raw))
-	if len(trimmed) != 4 {
-		return "", &ValidationError{Message: fmt.Sprintf("invalid FIR %q: expected 4 ASCII letters (e.g. LECM, LECB, GCCC)", raw)}
+	trimmed := strings.TrimSpace(raw)
+	return validateFIRCore(trimmed, raw)
+}
+
+// ValidateFIRStrict validates strictly 4 ASCII letters with no leading/trailing whitespace (MCP schema).
+func ValidateFIRStrict(raw string) (string, error) {
+	return validateFIRCore(raw, raw)
+}
+
+func validateFIRCore(s, orig string) (string, error) {
+	if len(s) != 4 {
+		return "", &ValidationError{Message: fmt.Sprintf("invalid FIR %q: expected 4 ASCII letters (e.g. LECM, LECB, GCCC)", orig)}
 	}
+	var out [4]byte
 	for i := 0; i < 4; i++ {
-		if trimmed[i] < 'A' || trimmed[i] > 'Z' {
-			return "", &ValidationError{Message: fmt.Sprintf("invalid FIR %q: expected 4 ASCII letters (e.g. LECM, LECB, GCCC)", raw)}
+		c := s[i]
+		if c >= 'a' && c <= 'z' {
+			out[i] = c - ('a' - 'A')
+		} else if c >= 'A' && c <= 'Z' {
+			out[i] = c
+		} else {
+			return "", &ValidationError{Message: fmt.Sprintf("invalid FIR %q: expected 4 ASCII letters (e.g. LECM, LECB, GCCC)", orig)}
 		}
 	}
-	return trimmed, nil
+	return string(out[:]), nil
 }
 
 // ValidateSearch validates an optional free-text search query.
@@ -123,49 +139,144 @@ func cleanPtr(p *string) string {
 	return t
 }
 
-// formatEpochMillis converts an ArcGIS epoch-millisecond timestamp to RFC 3339 UTC and Europe/Madrid strings.
-func formatEpochMillis(ms *int64) (utcStr, madridStr string) {
+func parseEpochMillis(ms *int64) (time.Time, bool) {
 	if ms == nil || *ms <= 0 {
-		return "", ""
+		return time.Time{}, false
 	}
 	// Guard against absurd dates outside [1970, 2200].
 	const maxReasonableMillis = int64(7258118400000) // 2200-01-01T00:00:00Z
 	if *ms > maxReasonableMillis {
-		return "", ""
+		return time.Time{}, false
 	}
-	t := time.UnixMilli(*ms).UTC()
-	return t.Format(time.RFC3339), t.In(locMadrid).Format(time.RFC3339)
+	return time.UnixMilli(*ms).UTC(), true
 }
 
-// stripHTML removes ArcGIS HTML markup from remarks fields while keeping readable plain text.
+// formatEpochMillis converts an ArcGIS epoch-millisecond timestamp to RFC 3339 UTC and Europe/Madrid strings,
+// preserving nonzero milliseconds via time.RFC3339Nano while keeping whole seconds unchanged (L07).
+func formatEpochMillis(ms *int64) (utcStr, madridStr string) {
+	t, ok := parseEpochMillis(ms)
+	if !ok {
+		return "", ""
+	}
+	return t.Format(time.RFC3339Nano), t.In(locMadrid).Format(time.RFC3339Nano)
+}
+
+// classifyNOTAMTemporalStatus evaluates a NOTAM's UTC validity range against now without
+// falsely claiming future or schedule-gated notices are active right now (H02).
+func classifyNOTAMTemporalStatus(startMS, endMS *int64, schedule string, now time.Time) string {
+	start, hasStart := parseEpochMillis(startMS)
+	end, hasEnd := parseEpochMillis(endMS)
+	if !hasStart {
+		return "validity_unknown"
+	}
+	nowUTC := now.UTC()
+	if nowUTC.Before(start) {
+		return "future"
+	}
+	if hasEnd && nowUTC.After(end) {
+		return "expired"
+	}
+	if strings.TrimSpace(schedule) != "" {
+		return "in_window_schedule_unevaluated"
+	}
+	return "in_window"
+}
+
+func isASCIILetter(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
+func isTagNameChar(c byte) bool {
+	return isASCIILetter(c) || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == ':'
+}
+
+// stripHTML removes recognizable, properly terminated HTML tags and comments while preserving
+// literal '<' / '>' comparisons (e.g. "10 < altitude < 20", "> 10 m") and respecting quoted
+// '>' characters inside tag attributes (M06).
 func stripHTML(raw string) string {
 	if raw == "" {
 		return ""
 	}
 	var b strings.Builder
 	b.Grow(len(raw))
-	inTag := false
-	for i := 0; i < len(raw); i++ {
-		ch := raw[i]
-		if ch == '<' {
-			// Insert space around block tags so words do not concatenate.
-			if !inTag {
-				b.WriteByte(' ')
-			}
-			inTag = true
+	n := len(raw)
+
+	for i := 0; i < n; {
+		if raw[i] != '<' {
+			b.WriteByte(raw[i])
+			i++
 			continue
 		}
-		if ch == '>' {
-			if inTag {
+
+		// HTML comment: <!-- ... -->
+		if i+4 <= n && raw[i:i+4] == "<!--" {
+			if end := strings.Index(raw[i+4:], "-->"); end >= 0 {
 				b.WriteByte(' ')
+				i = i + 4 + end + 3
+				continue
 			}
-			inTag = false
+			// Unterminated comment: preserve literally instead of swallowing remaining text.
+			b.WriteByte(raw[i])
+			i++
 			continue
 		}
-		if !inTag {
-			b.WriteByte(ch)
+
+		// Recognize opening/closing HTML tag: <tag ...> or </tag>
+		j := i + 1
+		if j < n && raw[j] == '/' {
+			j++
+		}
+		if j >= n || !isASCIILetter(raw[j]) {
+			// Literal '<' (e.g. "10 < altitude", "< 120 m")
+			b.WriteByte(raw[i])
+			i++
+			continue
+		}
+		for j < n && isTagNameChar(raw[j]) {
+			j++
+		}
+		// After tag name, require whitespace, '/', or '>' to be a valid tag.
+		if j < n && raw[j] != '>' && raw[j] != '/' && raw[j] != ' ' && raw[j] != '\t' && raw[j] != '\n' && raw[j] != '\r' {
+			b.WriteByte(raw[i])
+			i++
+			continue
+		}
+
+		// Scan until matching unquoted '>'.
+		var quote byte
+		foundClose := false
+		for j < n {
+			c := raw[j]
+			if quote != 0 {
+				if c == quote {
+					quote = 0
+				}
+				j++
+				continue
+			}
+			if c == '"' || c == '\'' {
+				quote = c
+				j++
+				continue
+			}
+			if c == '>' {
+				foundClose = true
+				j++
+				break
+			}
+			j++
+		}
+
+		if foundClose {
+			b.WriteByte(' ')
+			i = j
+		} else {
+			// Unterminated '<tag...': preserve literally instead of erasing safety text.
+			b.WriteByte(raw[i])
+			i++
 		}
 	}
+
 	unescaped := html.UnescapeString(b.String())
 	fields := strings.Fields(unescaped)
 	return strings.Join(fields, " ")
@@ -246,7 +357,7 @@ func formatInfraLimit(meters *float64, ref string) string {
 	return s
 }
 
-func normalizeNOTAMs(raws []arcGISFeature[rawNOTAM]) []NOTAM {
+func normalizeNOTAMs(raws []arcGISFeature[rawNOTAM], now time.Time) []NOTAM {
 	out := make([]NOTAM, 0, len(raws))
 	for _, feat := range raws {
 		a := feat.Attributes
@@ -254,6 +365,7 @@ func normalizeNOTAMs(raws []arcGISFeature[rawNOTAM]) []NOTAM {
 		untilUTC, untilMad := formatEpochMillis(a.ItemC)
 		crUTC, crMad := formatEpochMillis(a.IcaroCreationTime)
 
+		itemD := cleanPtr(a.ItemD)
 		itemE := cleanPtr(a.ItemE)
 		if itemE == "" {
 			itemE = cleanPtr(a.Description)
@@ -272,10 +384,11 @@ func normalizeNOTAMs(raws []arcGISFeature[rawNOTAM]) []NOTAM {
 			GFID:             cleanPtr(a.GFID),
 			NotamID:          cleanPtr(a.NotamID),
 			FIR:              strings.ToUpper(cleanPtr(a.FIR)),
+			TemporalStatus:   classifyNOTAMTemporalStatus(a.ItemB, a.ItemC, itemD, now),
 			ItemA:            cleanPtr(a.ItemA),
 			ItemB:            cleanPtr(a.ItemBStr),
 			ItemC:            cleanPtr(a.ItemCStr),
-			ItemD:            cleanPtr(a.ItemD),
+			ItemD:            itemD,
 			ItemE:            itemE,
 			ItemF:            cleanPtr(a.ItemF),
 			ItemG:            cleanPtr(a.ItemG),

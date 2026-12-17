@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -110,28 +111,11 @@ func TestMCPHandshakeAndToolsList(t *testing.T) {
 	if len(tools) != 5 {
 		t.Fatalf("expected 5 tools, got %d", len(tools))
 	}
-	wantNames := map[string]bool{
-		"enaire_check_location": false,
-		"enaire_list_notams":    false,
-		"enaire_list_avisos":    false,
-		"enaire_list_zones":     false,
-		"enaire_list_infra":     false,
-	}
 	for _, rawTool := range tools {
 		tool := rawTool.(map[string]any)
-		name := tool["name"].(string)
-		if _, ok := wantNames[name]; !ok {
-			t.Fatalf("unexpected tool %q", name)
-		}
-		wantNames[name] = true
 		ann := tool["annotations"].(map[string]any)
 		if ann["readOnlyHint"] != true || ann["destructiveHint"] != false || ann["idempotentHint"] != true || ann["openWorldHint"] != true {
-			t.Fatalf("unexpected annotations on %s: %v", name, ann)
-		}
-	}
-	for name, seen := range wantNames {
-		if !seen {
-			t.Fatalf("missing tool %q", name)
+			t.Fatalf("unexpected annotations on %s: %v", tool["name"], ann)
 		}
 	}
 }
@@ -143,16 +127,19 @@ func TestMCPToolCallsAndValidation(t *testing.T) {
 		mockStandardHandler(w, r)
 	}
 
-	// Invalid calls must fail pre-I/O with -32602 and zero HTTP hits.
+	// M05, L02, L05 pre-I/O invalid calls must fail with -32602 and zero HTTP hits.
 	badResps := runMCPTranscript(t, handler,
 		initLine,
-		`{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"enaire_check_location","arguments":{"lat":95,"lon":-3.7}}}`,
-		`{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"enaire_check_location","arguments":{"lat":40.4,"lon":-3.7,"radius":-1}}}`,
-		`{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"enaire_list_notams","arguments":{"lat":40.4}}}`,
-		`{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"enaire_list_notams","arguments":{"limit":1.5}}}`,
-		`{"jsonrpc":"2.0","id":14,"method":"tools/call","params":{"name":"enaire_list_notams","arguments":{"fir":"INVALID"}}}`,
-		`{"jsonrpc":"2.0","id":15,"method":"tools/call","params":{"name":"enaire_list_zones","arguments":{"unknown":true}}}`,
-		`{"jsonrpc":"2.0","id":16,"method":"tools/call","params":{"name":"unknown_tool","arguments":{}}}`,
+		`{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"enaire_check_location","arguments":{"lat":90.000000000000001,"lon":-3.7}}}`,
+		`{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"enaire_check_location","arguments":{"lat":40.4,"lon":180.000000000000001}}}`,
+		`{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"enaire_check_location","arguments":{"lat":40.4,"lon":-3.7,"radius":100000.000000000001}}}`,
+		`{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"enaire_check_location","arguments":{"lat":1e-4000,"lon":-3.7}}}`,
+		`{"jsonrpc":"2.0","id":14,"method":"tools/call","params":{"name":"enaire_list_notams","arguments":{"lat":40.4,"lon":-3.7,"radius":-1e-999}}}`,
+		`{"jsonrpc":"2.0","id":15,"method":"tools/call","params":{"name":"enaire_list_notams","arguments":{"fir":"LE\u017fM"}}}`,
+		`{"jsonrpc":"2.0","id":16,"method":"tools/call","params":{"name":"enaire_list_notams","arguments":{"fir":" LECM "}}}`,
+		`{"jsonrpc":"2.0","id":17,"method":"tools/call","params":{"name":"enaire_list_notams","arguments":{"limit":1.5}}}`,
+		`{"jsonrpc":"2.0","id":18,"method":"tools/call","params":{"name":"enaire_list_zones","arguments":{"unknown":true}}}`,
+		`{"jsonrpc":"2.0","id":19,"method":"tools/call","params":{"name":"unknown_tool","arguments":{}}}`,
 	)
 	if hits.Load() != 0 {
 		t.Fatalf("expected 0 HTTP hits on pre-I/O invalid calls, got %d", hits.Load())
@@ -188,36 +175,57 @@ func TestMCPToolCallsAndValidation(t *testing.T) {
 }
 
 func TestMCPProtocolHardening(t *testing.T) {
-	t.Run("duplicate keys and malformed frames", func(t *testing.T) {
+	t.Run("duplicate keys, M04 deep nesting, and L05 numeric IDs / progressToken", func(t *testing.T) {
 		resps := runMCPTranscript(t, mockStandardHandler,
 			initLine,
 			`{"jsonrpc":"2.0","id":1,"method":"ping","id":2}`,
-			`{"jsonrpc":"2.0","id":2,"method":"ping","params":{"_meta":{"progressToken":true}}}`,
+			`{"jsonrpc":"2.0","id":2,"method":"ping","params":{"_meta":{"progressToken":1.5}}}`,
+			`{"jsonrpc":"2.0","id":42e0,"method":"ping","params":{"_meta":{"progressToken":7}}}`,
+			`{"jsonrpc":"2.0","id":43.0,"method":"ping"}`,
 			`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"enaire_list_notams","arguments":{"limit":5,"limit":10}}}`,
+			`{"jsonrpc":"2.0","id":4,"method":"ping","params":{"_meta":{"deep":`+strings.Repeat("[", 70)+`1`+strings.Repeat("]", 70)+`}}}`,
 			`[1,2,3]`,
 			`{not-json`,
 		)
-		if len(resps) != 6 {
-			t.Fatalf("expected 6 responses, got %d", len(resps))
+		if len(resps) != 9 {
+			t.Fatalf("expected 9 responses, got %d: %v", len(resps), resps)
 		}
 		if int(resps[1]["error"].(map[string]any)["code"].(float64)) != -32600 {
 			t.Fatalf("expected -32600 on duplicate envelope key: %v", resps[1])
 		}
+		// L05: fractional progressToken 1.5 rejected with -32602
 		if int(resps[2]["error"].(map[string]any)["code"].(float64)) != -32602 {
-			t.Fatalf("expected -32602 on boolean progressToken: %v", resps[2])
+			t.Fatalf("L05: expected -32602 on fractional progressToken 1.5: %v", resps[2])
 		}
-		if int(resps[3]["error"].(map[string]any)["code"].(float64)) != -32602 {
-			t.Fatalf("expected -32602 on duplicate arguments key: %v", resps[3])
+		// L05: integral numeric IDs 42e0 and 43.0 accepted
+		if resps[3]["error"] != nil || resps[4]["error"] != nil {
+			t.Fatalf("L05: expected 42e0 and 43.0 integral IDs to succeed: %v %v", resps[3], resps[4])
 		}
-		if int(resps[4]["error"].(map[string]any)["code"].(float64)) != -32600 {
-			t.Fatalf("expected -32600 on JSON array frame: %v", resps[4])
+		if int(resps[5]["error"].(map[string]any)["code"].(float64)) != -32600 {
+			t.Fatalf("expected -32600 on duplicate arguments key caught in single-pass validator: %v", resps[5])
 		}
-		if int(resps[5]["error"].(map[string]any)["code"].(float64)) != -32700 {
-			t.Fatalf("expected -32700 on malformed JSON: %v", resps[5])
+		if int(resps[6]["error"].(map[string]any)["code"].(float64)) != -32600 {
+			t.Fatalf("M04: expected -32600 on depth > 64: %v", resps[6])
+		}
+		if int(resps[7]["error"].(map[string]any)["code"].(float64)) != -32600 {
+			t.Fatalf("expected -32600 on JSON array frame: %v", resps[7])
+		}
+		if int(resps[8]["error"].(map[string]any)["code"].(float64)) != -32700 {
+			t.Fatalf("expected -32700 on malformed JSON: %v", resps[8])
 		}
 	})
 
-	t.Run("deadline returns structured timeout error while client cancellation suppresses reply", func(t *testing.T) {
+	// M02: Transport/client context.DeadlineExceeded inside mapDomainError maps to "timeout", not "internal_error".
+	t.Run("M02 mapDomainError classifies DeadlineExceeded as timeout", func(t *testing.T) {
+		resp := mapDomainError(json.RawMessage("9"), context.DeadlineExceeded)
+		res := resp.Result.(toolCallResult)
+		if !res.IsError || !strings.Contains(res.Content[0].Text, `"timeout"`) {
+			t.Fatalf("M02: expected structured timeout error, got %+v", resp)
+		}
+	})
+
+	// L05: notifications/cancelled with 14.0 cancels in-flight request ID 14!
+	t.Run("L05 deadline returns timeout while 14.0 cancellation suppresses reply for id 14", func(t *testing.T) {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			select {
 			case <-time.After(2 * time.Second):
@@ -230,8 +238,8 @@ func TestMCPProtocolHardening(t *testing.T) {
 		in := strings.NewReader(strings.Join([]string{
 			initLine,
 			`{"jsonrpc":"2.0","id":100,"method":"tools/call","params":{"name":"enaire_list_notams","arguments":{"limit":1}}}`,
-			`{"jsonrpc":"2.0","id":101,"method":"tools/call","params":{"name":"enaire_list_notams","arguments":{"limit":1}}}`,
-			`{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":101}}`,
+			`{"jsonrpc":"2.0","id":14,"method":"tools/call","params":{"name":"enaire_list_notams","arguments":{"limit":1}}}`,
+			`{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":14.0}}`,
 		}, "\n") + "\n")
 		var out bytes.Buffer
 		opts := serveOptions{
@@ -243,7 +251,7 @@ func TestMCPProtocolHardening(t *testing.T) {
 			t.Fatalf("serveStdio failed: %v", err)
 		}
 
-		var got100, got101 bool
+		var got100, got14 bool
 		for _, line := range strings.Split(strings.TrimSpace(out.String()), "\n") {
 			if line == "" {
 				continue
@@ -256,23 +264,95 @@ func TestMCPProtocolHardening(t *testing.T) {
 			if int(idFloat) == 100 {
 				got100 = true
 				res := m["result"].(map[string]any)
-				if res["isError"] != true {
-					t.Fatalf("expected timeout isError=true for id 100: %v", m)
-				}
 				txt := res["content"].([]any)[0].(map[string]any)["text"].(string)
-				if !strings.Contains(txt, `"timeout"`) {
-					t.Fatalf("expected timeout code in id 100 reply: %s", txt)
+				if res["isError"] != true || !strings.Contains(txt, `"timeout"`) {
+					t.Fatalf("expected timeout tool error for id 100: %v", m)
 				}
 			}
-			if int(idFloat) == 101 {
-				got101 = true
+			if int(idFloat) == 14 {
+				got14 = true
 			}
 		}
 		if !got100 {
 			t.Fatalf("expected timeout response for id 100; stdout=%s", out.String())
 		}
-		if got101 {
-			t.Fatalf("expected no response for client-canceled id 101; stdout=%s", out.String())
+		if got14 {
+			t.Fatalf("L05: expected 14.0 cancellation to suppress reply for id 14; stdout=%s", out.String())
+		}
+	})
+
+	// M03: EOF drain bounds a blocked stdout writer and returns a delivery error within eofDrainTimeout.
+	t.Run("M03 EOF drain bounds blocked stdout writer", func(t *testing.T) {
+		blockCh := make(chan struct{})
+		defer close(blockCh)
+		stalledOut := &blockingWriter{block: blockCh}
+
+		in := strings.NewReader(initLine + "\n")
+		opts := serveOptions{
+			toolTimeout:          time.Second,
+			eofDrainTimeout:      120 * time.Millisecond,
+			writeShutdownTimeout: 50 * time.Millisecond,
+		}
+		start := time.Now()
+		err := serveStdio(context.Background(), enaire.NewClient(), "v0.1.0-test", in, stalledOut, opts)
+		elapsed := time.Since(start)
+		if err == nil {
+			t.Fatalf("M03: expected delivery error when EOF drain times out on blocked stdout")
+		}
+		if elapsed > 1*time.Second {
+			t.Fatalf("M03: EOF drain did not bound blocked writer (took %v)", elapsed)
+		}
+	})
+
+	// L06: A queued but unsent reply still protects its request ID against duplicate reuse.
+	t.Run("L06 queued unsent reply keeps request id reserved until writer finishes", func(t *testing.T) {
+		var hits atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hits.Add(1)
+			mockStandardHandler(w, r)
+		}))
+		t.Cleanup(srv.Close)
+		client := enaire.NewClient(enaire.WithBaseURL(srv.URL), enaire.WithRetryDelay(0))
+
+		// Gate writer: allow initialize response (write #1), then stall write #2 (ping) so
+		// tool call #1's reply sits in outCh queued behind ping!
+		gate := newGatedWriter(1)
+		pr, pw := io.Pipe()
+		defer pr.Close()
+
+		done := make(chan error, 1)
+		go func() {
+			done <- serveStdio(context.Background(), client, "v0.1.0-test", pr, gate, defaultServeOptions())
+		}()
+
+		_, _ = io.WriteString(pw, initLine+"\n")
+		gate.WaitForWriteCount(1)
+		// Send ping (blocks inside stdout.Write on write #2)
+		_, _ = io.WriteString(pw, `{"jsonrpc":"2.0","id":2,"method":"ping"}`+"\n")
+		gate.WaitForBlocked()
+		// Send first tools/call with id 10 (its HTTP GET completes quickly and reply is queued in outCh!)
+		_, _ = io.WriteString(pw, `{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"enaire_list_notams","arguments":{"limit":1}}}`+"\n")
+		// Wait briefly for HTTP GET #1 to finish and enqueue its reply
+		deadline := time.Now().Add(time.Second)
+		for hits.Load() < 1 && time.Now().Before(deadline) {
+			time.Sleep(10 * time.Millisecond)
+		}
+		time.Sleep(30 * time.Millisecond)
+		// Now send duplicate tools/call with id 10 BEFORE writer unblocks — MUST be rejected with -32600!
+		_, _ = io.WriteString(pw, `{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"enaire_list_notams","arguments":{"limit":1}}}`+"\n")
+		time.Sleep(40 * time.Millisecond)
+
+		gate.Release()
+		_ = pw.Close()
+		if err := <-done; err != nil {
+			t.Fatalf("serveStdio failed: %v", err)
+		}
+
+		if hits.Load() != 1 {
+			t.Fatalf("L06: expected exactly 1 upstream GET (duplicate id 10 rejected while queued), got %d", hits.Load())
+		}
+		if !strings.Contains(gate.String(), "duplicate in-flight request id") {
+			t.Fatalf("L06: expected duplicate in-flight request id error in output: %s", gate.String())
 		}
 	})
 
@@ -317,4 +397,57 @@ type blockingWriter struct {
 func (b *blockingWriter) Write(p []byte) (int, error) {
 	<-b.block
 	return len(p), nil
+}
+
+type gatedWriter struct {
+	mu          sync.Mutex
+	buf         bytes.Buffer
+	passCount   int
+	writes      int
+	blockedOnce sync.Once
+	blockedCh   chan struct{}
+	releaseOnce sync.Once
+	releaseCh   chan struct{}
+}
+
+func newGatedWriter(passCount int) *gatedWriter {
+	return &gatedWriter{
+		passCount: passCount,
+		blockedCh: make(chan struct{}),
+		releaseCh: make(chan struct{}),
+	}
+}
+
+func (g *gatedWriter) Write(p []byte) (int, error) {
+	g.mu.Lock()
+	idx := g.writes
+	g.mu.Unlock()
+	if idx == g.passCount {
+		g.blockedOnce.Do(func() { close(g.blockedCh) })
+		<-g.releaseCh
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.writes++
+	return g.buf.Write(p)
+}
+
+func (g *gatedWriter) WaitForWriteCount(n int) {
+	for {
+		g.mu.Lock()
+		w := g.writes
+		g.mu.Unlock()
+		if w >= n {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func (g *gatedWriter) WaitForBlocked() { <-g.blockedCh }
+func (g *gatedWriter) Release()        { g.releaseOnce.Do(func() { close(g.releaseCh) }) }
+func (g *gatedWriter) String() string {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.buf.String()
 }

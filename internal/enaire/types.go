@@ -21,9 +21,26 @@ const (
 	// DefaultListLimit is the default maximum number of items returned by list queries.
 	DefaultListLimit = 50
 
-	// LegalDisclaimer states the informational-only scope of ENAIRE Drones layer checks.
-	LegalDisclaimer = "Informational summary of queried ENAIRE Drones layers (NOTAMs, avisos, restricted zones, infrastructure zones, and general urban notice). This output does NOT constitute flight clearance or operational authorization and does not replace aerodrome CTR/ATZ, environmental (ENP), or AESA regulatory checks. Always verify official ENAIRE Drones (drones.enaire.es) and AESA rules before flight."
+	// LegalDisclaimer states the informational-only scope of the five queried ENAIRE Drones layers.
+	LegalDisclaimer = "Informational summary of five queried ENAIRE Drones layers (published UAS NOTAMs, operational avisos, restricted UAS zones, infrastructure zones, and general urban notices). This output does NOT constitute flight clearance or operational authorization and omits aerodrome CTR/ATZ, aeromodelling, photographic-restriction (RVF), protected natural area (ENP), and AESA regulatory checks. Always verify official ENAIRE Drones (drones.enaire.es) and AESA rules before flight."
 )
+
+// QueriedCheckLayers lists the five ArcGIS layers inspected by CheckLocation.
+var QueriedCheckLayers = []string{
+	"notams",
+	"avisos",
+	"restricted_zones",
+	"infrastructure_zones",
+	"urban_notices",
+}
+
+// OmittedCheckLayers lists notable ENAIRE Drones / regulatory layers NOT queried by CheckLocation.
+var OmittedCheckLayers = []string{
+	"aerodromes_ctr_atz",
+	"aeromodelling",
+	"photographic_restriction_rvf",
+	"protected_natural_areas_enp",
+}
 
 // SpatialQuery defines an EPSG:4326 point + optional radius (in meters) query.
 type SpatialQuery struct {
@@ -32,12 +49,13 @@ type SpatialQuery struct {
 	RadiusMeters float64 `json:"radius_meters"`
 }
 
-// NOTAM represents one normalized active UAS NOTAM from NOTAM/NOTAM_UAS_APP_V3/MapServer/1.
+// NOTAM represents one normalized published UAS NOTAM from NOTAM/NOTAM_UAS_APP_V3/MapServer/1.
 type NOTAM struct {
 	ObjectID         int64  `json:"object_id"`
 	GFID             string `json:"gfid,omitempty"`
 	NotamID          string `json:"notam_id"`
 	FIR              string `json:"fir,omitempty"`
+	TemporalStatus   string `json:"temporal_status"`
 	ItemA            string `json:"item_a,omitempty"`
 	ItemB            string `json:"item_b,omitempty"`
 	ItemC            string `json:"item_c,omitempty"`
@@ -139,21 +157,29 @@ type UrbanNotice struct {
 
 // LocationCheckCounts summarizes the count of intersecting features per queried layer.
 type LocationCheckCounts struct {
-	NOTAMs              int `json:"notams"`
-	Avisos              int `json:"avisos"`
-	RestrictedZones     int `json:"restricted_zones"`
-	InfrastructureZones int `json:"infrastructure_zones"`
-	UrbanNotices        int `json:"urban_notices"`
+	NOTAMs                    int `json:"notams"`
+	NOTAMsInWindow            int `json:"notams_in_window"`
+	NOTAMsScheduleUnevaluated int `json:"notams_schedule_unevaluated"`
+	NOTAMsFuture              int `json:"notams_future"`
+	NOTAMsExpired             int `json:"notams_expired"`
+	Avisos                    int `json:"avisos"`
+	RestrictedZones           int `json:"restricted_zones"`
+	InfrastructureZones       int `json:"infrastructure_zones"`
+	UrbanNotices              int `json:"urban_notices"`
 }
 
-// LocationCheckResult consolidates all ENAIRE Drones layer intersections for a coordinate and radius.
+// LocationCheckResult consolidates the five queried ENAIRE Drones layer intersections for a coordinate and radius.
+// HasRestrictions and UrbanNoticeApplicable are pointers so incomplete/truncated negative checks serialize as null (unknown) rather than false.
 type LocationCheckResult struct {
 	Latitude              float64             `json:"latitude"`
 	Longitude             float64             `json:"longitude"`
 	RadiusMeters          float64             `json:"radius_meters"`
 	RetrievedAt           string              `json:"retrieved_at"`
-	HasRestrictions       bool                `json:"has_restrictions"`
-	UrbanNoticeApplicable bool                `json:"urban_notice_applicable"`
+	CheckStatus           string              `json:"check_status"`
+	HasRestrictions       *bool               `json:"has_restrictions"`
+	UrbanNoticeApplicable *bool               `json:"urban_notice_applicable"`
+	QueriedLayers         []string            `json:"queried_layers"`
+	OmittedLayers         []string            `json:"omitted_layers"`
 	Counts                LocationCheckCounts `json:"counts"`
 	Truncated             bool                `json:"truncated"`
 	TruncatedLayers       []string            `json:"truncated_layers,omitempty"`
@@ -167,15 +193,18 @@ type LocationCheckResult struct {
 	Source                string              `json:"source"`
 }
 
-// NOTAMListResult is the normalized response for listing NOTAMs.
+// NOTAMListResult is the normalized response for listing published UAS NOTAMs.
 type NOTAMListResult struct {
 	Layer                 string        `json:"layer"`
 	RetrievedAt           string        `json:"retrieved_at"`
 	Spatial               *SpatialQuery `json:"spatial,omitempty"`
 	FilterFIR             string        `json:"filter_fir,omitempty"`
 	FilterSearch          string        `json:"filter_search,omitempty"`
-	TotalMatching         int           `json:"total_matching"`
+	TotalMatching         *int          `json:"total_matching,omitempty"`
+	ObservedMatching      int           `json:"observed_matching"`
 	Count                 int           `json:"count"`
+	PartialScan           bool          `json:"partial_scan"`
+	LimitApplied          bool          `json:"limit_applied"`
 	Truncated             bool          `json:"truncated"`
 	ExceededTransferLimit bool          `json:"exceeded_transfer_limit"`
 	NOTAMs                []NOTAM       `json:"notams"`
@@ -189,8 +218,11 @@ type AvisoListResult struct {
 	RetrievedAt           string        `json:"retrieved_at"`
 	Spatial               *SpatialQuery `json:"spatial,omitempty"`
 	FilterSearch          string        `json:"filter_search,omitempty"`
-	TotalMatching         int           `json:"total_matching"`
+	TotalMatching         *int          `json:"total_matching,omitempty"`
+	ObservedMatching      int           `json:"observed_matching"`
 	Count                 int           `json:"count"`
+	PartialScan           bool          `json:"partial_scan"`
+	LimitApplied          bool          `json:"limit_applied"`
 	Truncated             bool          `json:"truncated"`
 	ExceededTransferLimit bool          `json:"exceeded_transfer_limit"`
 	Avisos                []Aviso       `json:"avisos"`
@@ -205,8 +237,11 @@ type ZoneListResult struct {
 	Spatial               *SpatialQuery    `json:"spatial,omitempty"`
 	FilterType            string           `json:"filter_type,omitempty"`
 	FilterSearch          string           `json:"filter_search,omitempty"`
-	TotalMatching         int              `json:"total_matching"`
+	TotalMatching         *int             `json:"total_matching,omitempty"`
+	ObservedMatching      int              `json:"observed_matching"`
 	Count                 int              `json:"count"`
+	PartialScan           bool             `json:"partial_scan"`
+	LimitApplied          bool             `json:"limit_applied"`
 	Truncated             bool             `json:"truncated"`
 	ExceededTransferLimit bool             `json:"exceeded_transfer_limit"`
 	Zones                 []RestrictedZone `json:"zones"`
@@ -220,8 +255,11 @@ type InfraListResult struct {
 	RetrievedAt           string        `json:"retrieved_at"`
 	Spatial               *SpatialQuery `json:"spatial,omitempty"`
 	FilterSearch          string        `json:"filter_search,omitempty"`
-	TotalMatching         int           `json:"total_matching"`
+	TotalMatching         *int          `json:"total_matching,omitempty"`
+	ObservedMatching      int           `json:"observed_matching"`
 	Count                 int           `json:"count"`
+	PartialScan           bool          `json:"partial_scan"`
+	LimitApplied          bool          `json:"limit_applied"`
 	Truncated             bool          `json:"truncated"`
 	ExceededTransferLimit bool          `json:"exceeded_transfer_limit"`
 	InfraZones            []InfraZone   `json:"infrastructure_zones"`
@@ -263,7 +301,7 @@ type ValidationError struct {
 
 func (e *ValidationError) Error() string { return e.Message }
 
-// NotFoundError signals that a requested resource was not found (CLI exit 3).
+// NotFoundError signals that a requested resource was not found (CLI exit 3, reserved).
 type NotFoundError struct {
 	Message string
 }
@@ -295,14 +333,8 @@ type arcGISError struct {
 	Details []string `json:"details"`
 }
 
-type arcGISResponse[T any] struct {
-	ExceededTransferLimit bool               `json:"exceededTransferLimit"`
-	Error                 *arcGISError       `json:"error"`
-	Features              []arcGISFeature[T] `json:"features"`
-}
-
 type arcGISFeature[T any] struct {
-	Attributes T `json:"attributes"`
+	Attributes T
 }
 
 type rawNOTAM struct {
@@ -428,19 +460,104 @@ func ParseExactJSONInt64(trimmed []byte) (int64, error) {
 	return num.Int64(), nil
 }
 
-// ParseExactJSONFloat64 validates strict RFC 8259 JSON number grammar and parses a finite float64.
+// ParseExactJSONFloat64 validates strict RFC 8259 JSON number grammar and parses a finite float64,
+// rejecting nonzero underflow to zero (e.g. 1e-4000, -1e-999) and exponent DoS.
 func ParseExactJSONFloat64(trimmed []byte) (float64, error) {
-	if len(trimmed) == 0 || len(trimmed) > 64 {
-		return 0, fmt.Errorf("invalid numeric token")
+	v, _, err := parseExactDecimal(trimmed, false)
+	return v, err
+}
+
+// ParseStrictDecimalInRange parses a strict base-10 decimal token (rejecting hex, underscores,
+// leading zeros like 010, NaN/Inf, and nonzero underflow to zero) and validates exact decimal
+// bounds [minVal, maxVal] via *big.Rat BEFORE float64 rounding (M05, L04).
+func ParseStrictDecimalInRange(raw string, allowLeadingPlus bool, minVal, maxVal int64, name string) (float64, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return 0, &ValidationError{Message: fmt.Sprintf("%s must not be empty", name)}
 	}
-	if !isStrictJSONNumber(trimmed) {
-		return 0, fmt.Errorf("expected valid JSON number")
+	v, rat, err := parseExactDecimal([]byte(trimmed), allowLeadingPlus)
+	if err != nil {
+		return 0, &ValidationError{Message: fmt.Sprintf("invalid %s %q: %s", name, raw, err.Error())}
 	}
-	v, err := strconv.ParseFloat(string(trimmed), 64)
-	if err != nil || math.IsNaN(v) || math.IsInf(v, 0) {
-		return 0, fmt.Errorf("number out of finite float64 range")
+	minRat := big.NewRat(minVal, 1)
+	maxRat := big.NewRat(maxVal, 1)
+	if rat.Cmp(minRat) < 0 || rat.Cmp(maxRat) > 0 {
+		return 0, &ValidationError{Message: fmt.Sprintf("%s %q out of range [%d, %d]", name, raw, minVal, maxVal)}
 	}
 	return v, nil
+}
+
+// ParseBase10Int parses an explicit base-10 integer within [minVal, maxVal], rejecting octal
+// leading zeros (010), hex (0x10), underscores (1_0), signs when minVal >= 0, and overflow (L04).
+func ParseBase10Int(raw string, minVal, maxVal int, name string) (int, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return 0, &ValidationError{Message: fmt.Sprintf("%s must not be empty", name)}
+	}
+	if len(trimmed) > 32 {
+		return 0, &ValidationError{Message: fmt.Sprintf("invalid %s %q: integer token too long", name, raw)}
+	}
+	b := []byte(trimmed)
+	i := 0
+	if b[0] == '-' {
+		i = 1
+	}
+	if i >= len(b) {
+		return 0, &ValidationError{Message: fmt.Sprintf("invalid %s %q: expected base-10 integer", name, raw)}
+	}
+	if b[i] == '0' && len(b)-i > 1 {
+		return 0, &ValidationError{Message: fmt.Sprintf("invalid %s %q: leading zeros are not allowed (use base-10 integer)", name, raw)}
+	}
+	for ; i < len(b); i++ {
+		if b[i] < '0' || b[i] > '9' {
+			return 0, &ValidationError{Message: fmt.Sprintf("invalid %s %q: expected base-10 integer", name, raw)}
+		}
+	}
+	n, err := strconv.ParseInt(trimmed, 10, 64)
+	if err != nil {
+		return 0, &ValidationError{Message: fmt.Sprintf("invalid %s %q: integer out of range", name, raw)}
+	}
+	if n < int64(minVal) || n > int64(maxVal) {
+		return 0, &ValidationError{Message: fmt.Sprintf("%s %d out of range [%d, %d]", name, n, minVal, maxVal)}
+	}
+	return int(n), nil
+}
+
+func parseExactDecimal(trimmed []byte, allowLeadingPlus bool) (float64, *big.Rat, error) {
+	if len(trimmed) == 0 || len(trimmed) > 64 {
+		return 0, nil, fmt.Errorf("invalid numeric token")
+	}
+	norm := trimmed
+	if allowLeadingPlus && len(norm) > 0 && norm[0] == '+' {
+		norm = norm[1:]
+	}
+	if !isStrictJSONNumber(norm) {
+		return 0, nil, fmt.Errorf("expected valid base-10 decimal number")
+	}
+	s := string(norm)
+	if idx := strings.IndexAny(s, "eE"); idx >= 0 {
+		exp, err := strconv.Atoi(s[idx+1:])
+		if err != nil || exp > 30 || exp < -30 {
+			return 0, nil, fmt.Errorf("decimal exponent out of supported range [-30, 30]")
+		}
+	}
+	rat, ok := new(big.Rat).SetString(s)
+	if !ok {
+		return 0, nil, fmt.Errorf("invalid decimal number")
+	}
+	v, err := strconv.ParseFloat(s, 64)
+	if err != nil || math.IsNaN(v) || math.IsInf(v, 0) {
+		return 0, nil, fmt.Errorf("number out of finite float64 range")
+	}
+	// Reject nonzero values that underflow to 0.0 (e.g. -1e-999 or 1e-4000).
+	if rat.Sign() != 0 && v == 0 {
+		return 0, nil, fmt.Errorf("nonzero number underflows float64 precision")
+	}
+	// Normalize -0.0 to 0.0 for exact zero.
+	if rat.Sign() == 0 {
+		v = 0
+	}
+	return v, rat, nil
 }
 
 // isStrictJSONNumber checks RFC 8259 §6 number grammar.

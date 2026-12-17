@@ -25,7 +25,7 @@ type App struct {
 	RunMCP  func(ctx context.Context, client *enaire.Client, in io.Reader, out io.Writer) error
 }
 
-// Run executes the CLI command and returns a stable exit code (0/1/2/3).
+// Run executes the CLI command and returns a stable exit code (0/1/2; 3 reserved).
 func (a *App) Run(ctx context.Context, args []string) int {
 	if a.Client == nil {
 		a.Client = enaire.NewClient()
@@ -35,7 +35,7 @@ func (a *App) Run(ctx context.Context, args []string) int {
 	}
 
 	if len(args) == 0 {
-		if err := writeUsage(a.Stdout); err != nil {
+		if err := writeUsage(ctx, a.Stdout); err != nil {
 			return writeError(a.Stderr, false, err)
 		}
 		return ExitOK
@@ -49,14 +49,14 @@ func (a *App) Run(ctx context.Context, args []string) int {
 		if len(rest) > 0 {
 			return writeError(a.Stderr, EffectiveHumanFlag(rest), &enaire.ValidationError{Message: fmt.Sprintf("unexpected argument %q for %s", rest[0], cmd)})
 		}
-		if err := writeUsage(a.Stdout); err != nil {
+		if err := writeUsage(ctx, a.Stdout); err != nil {
 			return writeError(a.Stderr, false, err)
 		}
 		return ExitOK
 	case "help":
-		return a.runHelp(rest)
+		return a.runHelp(ctx, rest)
 	case "version", "--version":
-		return a.runVersion(rest)
+		return a.runVersion(ctx, rest)
 	case "check":
 		return a.runCheck(ctx, rest)
 	case "notams":
@@ -74,9 +74,9 @@ func (a *App) Run(ctx context.Context, args []string) int {
 	}
 }
 
-func (a *App) runHelp(args []string) int {
+func (a *App) runHelp(ctx context.Context, args []string) int {
 	if len(args) == 0 {
-		if err := writeUsage(a.Stdout); err != nil {
+		if err := writeUsage(ctx, a.Stdout); err != nil {
 			return writeError(a.Stderr, false, err)
 		}
 		return ExitOK
@@ -91,18 +91,18 @@ func (a *App) runHelp(args []string) int {
 	if !ok {
 		return writeError(a.Stderr, false, &enaire.ValidationError{Message: fmt.Sprintf("unknown help topic %q", args[0])})
 	}
-	if _, err := io.WriteString(a.Stdout, text); err != nil {
+	if err := writeBytesWithContext(ctx, a.Stdout, []byte(text)); err != nil {
 		return writeError(a.Stderr, false, err)
 	}
 	return ExitOK
 }
 
-func (a *App) runVersion(args []string) int {
+func (a *App) runVersion(ctx context.Context, args []string) int {
 	humanHint := EffectiveHumanFlag(args)
 	fs := newFlagSet("version")
 	var human bool
 	fs.BoolVar(&human, "human", false, "human-readable output")
-	pos, err := parseFlags(fs, args, map[string]bool{"--human": true, "-human": true}, nil, nil)
+	pos, err := parseFlags(fs, args, map[string]bool{"--human": true, "-human": true}, nil, nil, nil)
 	if err != nil {
 		return writeError(a.Stderr, humanHint, err)
 	}
@@ -110,12 +110,13 @@ func (a *App) runVersion(args []string) int {
 		return writeError(a.Stderr, human, &enaire.ValidationError{Message: fmt.Sprintf("unexpected argument %q", pos[0])})
 	}
 	if human {
-		if _, err := fmt.Fprintf(a.Stdout, "enaire-drones-cli %s\n", sanitizeText(a.Version)); err != nil {
+		line := fmt.Sprintf("enaire-drones-cli %s\n", sanitizeText(a.Version))
+		if err := writeBytesWithContext(ctx, a.Stdout, []byte(line)); err != nil {
 			return writeError(a.Stderr, true, err)
 		}
 		return ExitOK
 	}
-	if err := writeJSON(a.Stdout, map[string]string{"name": "enaire-drones-cli", "version": a.Version}); err != nil {
+	if err := writeJSON(ctx, a.Stdout, map[string]string{"name": "enaire-drones-cli", "version": a.Version}); err != nil {
 		return writeError(a.Stderr, false, err)
 	}
 	return ExitOK
@@ -162,7 +163,9 @@ func (a *App) runCheck(ctx context.Context, args []string) int {
 		"--lon": true, "-lon": true,
 		"--radius": true, "-radius": true,
 	}
-	pos, err := parseFlags(fs, args, boolFlags, valFlags, numFlags)
+	nonEmpty := map[string]bool{"lat": true, "lon": true, "radius": true, "timeout": true}
+
+	pos, err := parseFlags(fs, args, boolFlags, valFlags, numFlags, nonEmpty)
 	if err != nil {
 		return writeError(a.Stderr, humanHint, err)
 	}
@@ -172,34 +175,25 @@ func (a *App) runCheck(ctx context.Context, args []string) int {
 	if len(pos) > 0 {
 		return writeError(a.Stderr, human, &enaire.ValidationError{Message: fmt.Sprintf("unexpected argument %q for check", pos[0])})
 	}
-	if err := rejectExplicitEmptyFlags(fs, map[string]bool{"lat": true, "lon": true, "radius": true}); err != nil {
-		return writeError(a.Stderr, human, err)
-	}
 
 	seen := visitedFlags(fs)
 	if !seen["lat"] || !seen["lon"] {
 		return writeError(a.Stderr, human, &enaire.ValidationError{Message: "check requires both --lat and --lon"})
 	}
-	lat, err := parseFiniteFloat(latRaw, "lat")
+	lat, err := enaire.ParseStrictDecimalInRange(latRaw, false, -90, 90, "--lat")
 	if err != nil {
 		return writeError(a.Stderr, human, err)
 	}
-	lon, err := parseFiniteFloat(lonRaw, "lon")
+	lon, err := enaire.ParseStrictDecimalInRange(lonRaw, false, -180, 180, "--lon")
 	if err != nil {
 		return writeError(a.Stderr, human, err)
 	}
 	radius := 0.0
 	if seen["radius"] {
-		radius, err = parseFiniteFloat(radiusRaw, "radius")
+		radius, err = enaire.ParseStrictDecimalInRange(radiusRaw, false, 0, int64(enaire.MaxRadiusMeters), "--radius")
 		if err != nil {
 			return writeError(a.Stderr, human, err)
 		}
-	}
-	if err := enaire.ValidateCoordinates(lat, lon); err != nil {
-		return writeError(a.Stderr, human, err)
-	}
-	if err := enaire.ValidateRadius(radius); err != nil {
-		return writeError(a.Stderr, human, err)
 	}
 
 	reqCtx, cancel := context.WithTimeout(ctx, timeout)
@@ -209,12 +203,12 @@ func (a *App) runCheck(ctx context.Context, args []string) int {
 		return writeError(a.Stderr, human, err)
 	}
 	if human {
-		if err := renderCheckHuman(a.Stdout, res); err != nil {
+		if err := renderCheckHuman(ctx, a.Stdout, res); err != nil {
 			return writeError(a.Stderr, true, err)
 		}
 		return ExitOK
 	}
-	if err := writeJSON(a.Stdout, res); err != nil {
+	if err := writeJSON(ctx, a.Stdout, res); err != nil {
 		return writeError(a.Stderr, false, err)
 	}
 	return ExitOK
@@ -229,7 +223,7 @@ func (a *App) runNOTAMs(ctx context.Context, args []string) int {
 		radiusRaw string
 		fir       string
 		search    string
-		limit     int
+		limitRaw  string
 		human     bool
 		timeout   time.Duration
 	)
@@ -238,7 +232,7 @@ func (a *App) runNOTAMs(ctx context.Context, args []string) int {
 	fs.StringVar(&radiusRaw, "radius", "", "optional spatial radius in meters")
 	fs.StringVar(&fir, "fir", "", "filter by 4-letter ICAO FIR (e.g. LECM, LECB, GCCC)")
 	fs.StringVar(&search, "search", "", "accent-insensitive text filter")
-	fs.IntVar(&limit, "limit", enaire.DefaultListLimit, "maximum records to return (0 for server default)")
+	fs.StringVar(&limitRaw, "limit", strconv.Itoa(enaire.DefaultListLimit), "maximum records to return (0 for all scanned)")
 	fs.BoolVar(&human, "human", false, "human-readable output")
 	fs.DurationVar(&timeout, "timeout", defaultCommandTimeout, "request timeout")
 
@@ -258,7 +252,9 @@ func (a *App) runNOTAMs(ctx context.Context, args []string) int {
 		"--radius": true, "-radius": true,
 		"--limit": true, "-limit": true,
 	}
-	pos, err := parseFlags(fs, args, boolFlags, valFlags, numFlags)
+	nonEmpty := map[string]bool{"lat": true, "lon": true, "radius": true, "fir": true, "search": true, "limit": true, "timeout": true}
+
+	pos, err := parseFlags(fs, args, boolFlags, valFlags, numFlags, nonEmpty)
 	if err != nil {
 		return writeError(a.Stderr, humanHint, err)
 	}
@@ -268,15 +264,13 @@ func (a *App) runNOTAMs(ctx context.Context, args []string) int {
 	if len(pos) > 0 {
 		return writeError(a.Stderr, human, &enaire.ValidationError{Message: fmt.Sprintf("unexpected argument %q for notams", pos[0])})
 	}
-	if err := rejectExplicitEmptyFlags(fs, map[string]bool{"lat": true, "lon": true, "radius": true, "fir": true, "search": true}); err != nil {
-		return writeError(a.Stderr, human, err)
-	}
 
 	spatial, err := parseOptionalSpatialFlags(fs, latRaw, lonRaw, radiusRaw)
 	if err != nil {
 		return writeError(a.Stderr, human, err)
 	}
-	if err := enaire.ValidateLimit(limit); err != nil {
+	limit, err := enaire.ParseBase10Int(limitRaw, 0, enaire.MaxLimit, "--limit")
+	if err != nil {
 		return writeError(a.Stderr, human, err)
 	}
 	if fir != "" {
@@ -300,12 +294,12 @@ func (a *App) runNOTAMs(ctx context.Context, args []string) int {
 		return writeError(a.Stderr, human, err)
 	}
 	if human {
-		if err := renderNOTAMsHuman(a.Stdout, res); err != nil {
+		if err := renderNOTAMsHuman(ctx, a.Stdout, res); err != nil {
 			return writeError(a.Stderr, true, err)
 		}
 		return ExitOK
 	}
-	if err := writeJSON(a.Stdout, res); err != nil {
+	if err := writeJSON(ctx, a.Stdout, res); err != nil {
 		return writeError(a.Stderr, false, err)
 	}
 	return ExitOK
@@ -319,7 +313,7 @@ func (a *App) runAvisos(ctx context.Context, args []string) int {
 		lonRaw    string
 		radiusRaw string
 		search    string
-		limit     int
+		limitRaw  string
 		human     bool
 		timeout   time.Duration
 	)
@@ -327,7 +321,7 @@ func (a *App) runAvisos(ctx context.Context, args []string) int {
 	fs.StringVar(&lonRaw, "lon", "", "optional WGS84 longitude")
 	fs.StringVar(&radiusRaw, "radius", "", "optional spatial radius in meters")
 	fs.StringVar(&search, "search", "", "accent-insensitive text filter")
-	fs.IntVar(&limit, "limit", enaire.DefaultListLimit, "maximum records to return (0 for server default)")
+	fs.StringVar(&limitRaw, "limit", strconv.Itoa(enaire.DefaultListLimit), "maximum records to return (0 for all scanned)")
 	fs.BoolVar(&human, "human", false, "human-readable output")
 	fs.DurationVar(&timeout, "timeout", defaultCommandTimeout, "request timeout")
 
@@ -346,7 +340,9 @@ func (a *App) runAvisos(ctx context.Context, args []string) int {
 		"--radius": true, "-radius": true,
 		"--limit": true, "-limit": true,
 	}
-	pos, err := parseFlags(fs, args, boolFlags, valFlags, numFlags)
+	nonEmpty := map[string]bool{"lat": true, "lon": true, "radius": true, "search": true, "limit": true, "timeout": true}
+
+	pos, err := parseFlags(fs, args, boolFlags, valFlags, numFlags, nonEmpty)
 	if err != nil {
 		return writeError(a.Stderr, humanHint, err)
 	}
@@ -356,15 +352,13 @@ func (a *App) runAvisos(ctx context.Context, args []string) int {
 	if len(pos) > 0 {
 		return writeError(a.Stderr, human, &enaire.ValidationError{Message: fmt.Sprintf("unexpected argument %q for avisos", pos[0])})
 	}
-	if err := rejectExplicitEmptyFlags(fs, map[string]bool{"lat": true, "lon": true, "radius": true, "search": true}); err != nil {
-		return writeError(a.Stderr, human, err)
-	}
 
 	spatial, err := parseOptionalSpatialFlags(fs, latRaw, lonRaw, radiusRaw)
 	if err != nil {
 		return writeError(a.Stderr, human, err)
 	}
-	if err := enaire.ValidateLimit(limit); err != nil {
+	limit, err := enaire.ParseBase10Int(limitRaw, 0, enaire.MaxLimit, "--limit")
+	if err != nil {
 		return writeError(a.Stderr, human, err)
 	}
 	if err := enaire.ValidateSearch(search); err != nil {
@@ -382,12 +376,12 @@ func (a *App) runAvisos(ctx context.Context, args []string) int {
 		return writeError(a.Stderr, human, err)
 	}
 	if human {
-		if err := renderAvisosHuman(a.Stdout, res); err != nil {
+		if err := renderAvisosHuman(ctx, a.Stdout, res); err != nil {
 			return writeError(a.Stderr, true, err)
 		}
 		return ExitOK
 	}
-	if err := writeJSON(a.Stdout, res); err != nil {
+	if err := writeJSON(ctx, a.Stdout, res); err != nil {
 		return writeError(a.Stderr, false, err)
 	}
 	return ExitOK
@@ -402,7 +396,7 @@ func (a *App) runZones(ctx context.Context, args []string) int {
 		radiusRaw string
 		zoneType  string
 		search    string
-		limit     int
+		limitRaw  string
 		human     bool
 		timeout   time.Duration
 	)
@@ -411,7 +405,7 @@ func (a *App) runZones(ctx context.Context, args []string) int {
 	fs.StringVar(&radiusRaw, "radius", "", "optional spatial radius in meters")
 	fs.StringVar(&zoneType, "type", "", "filter by zone type (e.g. R-Restringida, P-Prohibida, TRA, TSA, ENR_5_5)")
 	fs.StringVar(&search, "search", "", "accent-insensitive text filter")
-	fs.IntVar(&limit, "limit", enaire.DefaultListLimit, "maximum records to return (0 for server default)")
+	fs.StringVar(&limitRaw, "limit", strconv.Itoa(enaire.DefaultListLimit), "maximum records to return (0 for all scanned)")
 	fs.BoolVar(&human, "human", false, "human-readable output")
 	fs.DurationVar(&timeout, "timeout", defaultCommandTimeout, "request timeout")
 
@@ -431,7 +425,9 @@ func (a *App) runZones(ctx context.Context, args []string) int {
 		"--radius": true, "-radius": true,
 		"--limit": true, "-limit": true,
 	}
-	pos, err := parseFlags(fs, args, boolFlags, valFlags, numFlags)
+	nonEmpty := map[string]bool{"lat": true, "lon": true, "radius": true, "type": true, "search": true, "limit": true, "timeout": true}
+
+	pos, err := parseFlags(fs, args, boolFlags, valFlags, numFlags, nonEmpty)
 	if err != nil {
 		return writeError(a.Stderr, humanHint, err)
 	}
@@ -441,15 +437,13 @@ func (a *App) runZones(ctx context.Context, args []string) int {
 	if len(pos) > 0 {
 		return writeError(a.Stderr, human, &enaire.ValidationError{Message: fmt.Sprintf("unexpected argument %q for zonas", pos[0])})
 	}
-	if err := rejectExplicitEmptyFlags(fs, map[string]bool{"lat": true, "lon": true, "radius": true, "type": true, "search": true}); err != nil {
-		return writeError(a.Stderr, human, err)
-	}
 
 	spatial, err := parseOptionalSpatialFlags(fs, latRaw, lonRaw, radiusRaw)
 	if err != nil {
 		return writeError(a.Stderr, human, err)
 	}
-	if err := enaire.ValidateLimit(limit); err != nil {
+	limit, err := enaire.ParseBase10Int(limitRaw, 0, enaire.MaxLimit, "--limit")
+	if err != nil {
 		return writeError(a.Stderr, human, err)
 	}
 	if err := enaire.ValidateZoneType(zoneType); err != nil {
@@ -471,12 +465,12 @@ func (a *App) runZones(ctx context.Context, args []string) int {
 		return writeError(a.Stderr, human, err)
 	}
 	if human {
-		if err := renderZonesHuman(a.Stdout, res); err != nil {
+		if err := renderZonesHuman(ctx, a.Stdout, res); err != nil {
 			return writeError(a.Stderr, true, err)
 		}
 		return ExitOK
 	}
-	if err := writeJSON(a.Stdout, res); err != nil {
+	if err := writeJSON(ctx, a.Stdout, res); err != nil {
 		return writeError(a.Stderr, false, err)
 	}
 	return ExitOK
@@ -490,7 +484,7 @@ func (a *App) runInfra(ctx context.Context, args []string) int {
 		lonRaw    string
 		radiusRaw string
 		search    string
-		limit     int
+		limitRaw  string
 		human     bool
 		timeout   time.Duration
 	)
@@ -498,7 +492,7 @@ func (a *App) runInfra(ctx context.Context, args []string) int {
 	fs.StringVar(&lonRaw, "lon", "", "optional WGS84 longitude")
 	fs.StringVar(&radiusRaw, "radius", "", "optional spatial radius in meters")
 	fs.StringVar(&search, "search", "", "accent-insensitive text filter")
-	fs.IntVar(&limit, "limit", enaire.DefaultListLimit, "maximum records to return (0 for server default)")
+	fs.StringVar(&limitRaw, "limit", strconv.Itoa(enaire.DefaultListLimit), "maximum records to return (0 for all scanned)")
 	fs.BoolVar(&human, "human", false, "human-readable output")
 	fs.DurationVar(&timeout, "timeout", defaultCommandTimeout, "request timeout")
 
@@ -517,7 +511,9 @@ func (a *App) runInfra(ctx context.Context, args []string) int {
 		"--radius": true, "-radius": true,
 		"--limit": true, "-limit": true,
 	}
-	pos, err := parseFlags(fs, args, boolFlags, valFlags, numFlags)
+	nonEmpty := map[string]bool{"lat": true, "lon": true, "radius": true, "search": true, "limit": true, "timeout": true}
+
+	pos, err := parseFlags(fs, args, boolFlags, valFlags, numFlags, nonEmpty)
 	if err != nil {
 		return writeError(a.Stderr, humanHint, err)
 	}
@@ -527,15 +523,13 @@ func (a *App) runInfra(ctx context.Context, args []string) int {
 	if len(pos) > 0 {
 		return writeError(a.Stderr, human, &enaire.ValidationError{Message: fmt.Sprintf("unexpected argument %q for infra", pos[0])})
 	}
-	if err := rejectExplicitEmptyFlags(fs, map[string]bool{"lat": true, "lon": true, "radius": true, "search": true}); err != nil {
-		return writeError(a.Stderr, human, err)
-	}
 
 	spatial, err := parseOptionalSpatialFlags(fs, latRaw, lonRaw, radiusRaw)
 	if err != nil {
 		return writeError(a.Stderr, human, err)
 	}
-	if err := enaire.ValidateLimit(limit); err != nil {
+	limit, err := enaire.ParseBase10Int(limitRaw, 0, enaire.MaxLimit, "--limit")
+	if err != nil {
 		return writeError(a.Stderr, human, err)
 	}
 	if err := enaire.ValidateSearch(search); err != nil {
@@ -553,12 +547,12 @@ func (a *App) runInfra(ctx context.Context, args []string) int {
 		return writeError(a.Stderr, human, err)
 	}
 	if human {
-		if err := renderInfraHuman(a.Stdout, res); err != nil {
+		if err := renderInfraHuman(ctx, a.Stdout, res); err != nil {
 			return writeError(a.Stderr, true, err)
 		}
 		return ExitOK
 	}
-	if err := writeJSON(a.Stdout, res); err != nil {
+	if err := writeJSON(ctx, a.Stdout, res); err != nil {
 		return writeError(a.Stderr, false, err)
 	}
 	return ExitOK
@@ -578,31 +572,6 @@ func visitedFlags(fs *flag.FlagSet) map[string]bool {
 	return seen
 }
 
-func rejectExplicitEmptyFlags(fs *flag.FlagSet, names map[string]bool) error {
-	var foundErr error
-	fs.Visit(func(f *flag.Flag) {
-		if foundErr != nil {
-			return
-		}
-		if names[f.Name] && strings.TrimSpace(f.Value.String()) == "" {
-			foundErr = &enaire.ValidationError{Message: fmt.Sprintf("--%s must not be empty", f.Name)}
-		}
-	})
-	return foundErr
-}
-
-func parseFiniteFloat(raw, name string) (float64, error) {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
-		return 0, &enaire.ValidationError{Message: fmt.Sprintf("--%s must not be empty", name)}
-	}
-	v, err := strconv.ParseFloat(trimmed, 64)
-	if err != nil || math.IsNaN(v) || math.IsInf(v, 0) {
-		return 0, &enaire.ValidationError{Message: fmt.Sprintf("invalid --%s %q: expected finite decimal number", name, raw)}
-	}
-	return v, nil
-}
-
 func parseOptionalSpatialFlags(fs *flag.FlagSet, latRaw, lonRaw, radiusRaw string) (*enaire.SpatialQuery, error) {
 	seen := visitedFlags(fs)
 	if seen["lat"] != seen["lon"] {
@@ -614,26 +583,22 @@ func parseOptionalSpatialFlags(fs *flag.FlagSet, latRaw, lonRaw, radiusRaw strin
 		}
 		return nil, nil
 	}
-	lat, err := parseFiniteFloat(latRaw, "lat")
+	lat, err := enaire.ParseStrictDecimalInRange(latRaw, false, -90, 90, "--lat")
 	if err != nil {
 		return nil, err
 	}
-	lon, err := parseFiniteFloat(lonRaw, "lon")
+	lon, err := enaire.ParseStrictDecimalInRange(lonRaw, false, -180, 180, "--lon")
 	if err != nil {
 		return nil, err
 	}
 	radius := 0.0
 	if seen["radius"] {
-		radius, err = parseFiniteFloat(radiusRaw, "radius")
+		radius, err = enaire.ParseStrictDecimalInRange(radiusRaw, false, 0, int64(enaire.MaxRadiusMeters), "--radius")
 		if err != nil {
 			return nil, err
 		}
 	}
-	sp := &enaire.SpatialQuery{Lat: lat, Lon: lon, RadiusMeters: radius}
-	if err := enaire.ValidateSpatialQuery(sp); err != nil {
-		return nil, err
-	}
-	return sp, nil
+	return &enaire.SpatialQuery{Lat: lat, Lon: lon, RadiusMeters: radius}, nil
 }
 
 // EffectiveHumanFlag mirrors Go's flag bool parsing (strconv.ParseBool, respecting "--").
@@ -657,7 +622,7 @@ func EffectiveHumanFlag(args []string) bool {
 	return human
 }
 
-// isNegativeNumberToken checks whether tok is a negative number literal (e.g. "-3.7038", "-10")
+// isNegativeNumberToken checks whether tok is a negative numeric literal (e.g. "-3.7038", "-10")
 // so negative longitudes/latitudes work naturally as `--lon -3.7038` while still rejecting flags like `--human`.
 func isNegativeNumberToken(tok string) bool {
 	if len(tok) < 2 || tok[0] != '-' {
@@ -672,7 +637,13 @@ func isNegativeNumberToken(tok string) bool {
 	return err == nil && !math.IsNaN(v) && !math.IsInf(v, 0)
 }
 
-func parseFlags(fs *flag.FlagSet, args []string, boolFlags, valFlags, numFlags map[string]bool) ([]string, error) {
+func flagBareName(tok string) string {
+	return strings.TrimLeft(tok, "-")
+}
+
+// parseFlags allows flags in any order, strictly enforces "--", and rejects empty/whitespace
+// values on EVERY occurrence of nonEmptyFlags (L03) even when a later duplicate overrides it.
+func parseFlags(fs *flag.FlagSet, args []string, boolFlags, valFlags, numFlags, nonEmptyFlags map[string]bool) ([]string, error) {
 	var flagArgs []string
 	var posArgs []string
 
@@ -689,7 +660,15 @@ func parseFlags(fs *flag.FlagSet, args []string, boolFlags, valFlags, numFlags m
 		if tok == "-h" || tok == "--help" {
 			return nil, &enaire.ValidationError{Message: fmt.Sprintf("run 'enaire-drones help %s' for command usage", fs.Name())}
 		}
-		if strings.Contains(tok, "=") {
+		if eqIdx := strings.IndexByte(tok, '='); eqIdx >= 0 {
+			flagTok := tok[:eqIdx]
+			val := tok[eqIdx+1:]
+			if !boolFlags[flagTok] && !valFlags[flagTok] {
+				return nil, &enaire.ValidationError{Message: fmt.Sprintf("unknown flag %q", flagTok)}
+			}
+			if nonEmptyFlags[flagBareName(flagTok)] && strings.TrimSpace(val) == "" {
+				return nil, &enaire.ValidationError{Message: fmt.Sprintf("--%s must not be empty", flagBareName(flagTok))}
+			}
 			flagArgs = append(flagArgs, tok)
 			continue
 		}
@@ -705,6 +684,9 @@ func parseFlags(fs *flag.FlagSet, args []string, boolFlags, valFlags, numFlags m
 			if next == "--" || (strings.HasPrefix(next, "-") && next != "-" && !(numFlags[tok] && isNegativeNumberToken(next))) {
 				return nil, &enaire.ValidationError{Message: fmt.Sprintf("flag %s requires a value (got option %q; pass %s=%s for a literal leading dash)", tok, next, tok, next)}
 			}
+			if nonEmptyFlags[flagBareName(tok)] && strings.TrimSpace(next) == "" {
+				return nil, &enaire.ValidationError{Message: fmt.Sprintf("--%s must not be empty", flagBareName(tok))}
+			}
 			flagArgs = append(flagArgs, tok, next)
 			i++
 			continue
@@ -719,46 +701,50 @@ func parseFlags(fs *flag.FlagSet, args []string, boolFlags, valFlags, numFlags m
 	return posArgs, nil
 }
 
-func writeUsage(w io.Writer) error {
+func writeUsage(ctx context.Context, w io.Writer) error {
 	const usage = `enaire-drones — Spain ENAIRE Drones CLI & read-only stdio MCP server
 
 Usage:
   enaire-drones <command> [flags]
 
 Commands:
-  check      Check all ENAIRE Drones layers at a WGS84 coordinate (--lat, --lon, [--radius])
-  notams     List active UAS NOTAMs (optional spatial filter, --fir, --search, --limit)
+  check      Check five ENAIRE Drones layers at a WGS84 coordinate (--lat, --lon, [--radius])
+  notams     List published UAS NOTAMs (optional spatial filter, --fir, --search, --limit)
   avisos     List operational UAS avisos (optional spatial filter, --search, --limit)
   zonas      List restricted UAS geographic zones (optional spatial filter, --type, --search, --limit)
   infra      List infrastructure UAS geographic zones (optional spatial filter, --search, --limit)
   mcp        Run strictly read-only JSON-RPC 2.0 MCP server over stdio
   version    Print CLI version
-  help       Show general or per-command help (enaire-drones help <command>)
+  help       Show general or per-command help (enaire-drones help [command])
+
+Output modes:
+  Data commands and version emit JSON on stdout by default (pass --human for terminal-safe text).
+  help / --help emit plain text; mcp speaks JSON-RPC 2.0 over stdin/stdout.
 
 Common flags:
-  --human               Terminal-safe human output (default: JSON)
+  --human               Terminal-safe human output (default: JSON for data/version)
   --timeout <duration>  Request timeout (default: 25s)
 
 Exit codes:
-  0  Success
+  0  Success (including valid queries that return zero matches)
   1  Upstream, network, ArcGIS error, rate-limit (403/429), malformed response, or stdout write error
-  2  Invalid arguments, flags, coordinates/radius/FIR, or invalid ENAIRE_DRONES_BASE_URL
-  3  Resource not found
+  2  Invalid arguments, flags, coordinates/radius/FIR/limit, or invalid ENAIRE_DRONES_BASE_URL
+  3  Reserved for resource-not-found lookups (no current command returns 3)
 `
-	_, err := io.WriteString(w, usage)
-	return err
+	return writeBytesWithContext(ctx, w, []byte(usage))
 }
 
 func commandHelpText(cmd string) (string, bool) {
 	switch cmd {
 	case "check":
 		return "Usage: enaire-drones check --lat <lat> --lon <lon> [--radius <meters>] [--human] [--timeout 25s]\n" +
-			"Queries active NOTAMs, operational avisos, restricted UAS zones, infrastructure zones, and general urban notices\n" +
-			"intersecting the given WGS84 coordinate (default --radius 0 = exact point; max 100000m).\n" +
-			"Note: informational only; does not grant flight clearance. Verify official ENAIRE Drones and AESA rules.\n", true
+			"Queries five ENAIRE Drones ArcGIS REST layers (published UAS NOTAMs, operational avisos, restricted UAS zones,\n" +
+			"infrastructure zones, and general urban notices) intersecting the WGS84 point (default --radius 0 = exact point; max 100000m).\n" +
+			"Note: informational only; omits aerodrome CTR/ATZ, aeromodelling, RVF, ENP, and AESA regulatory checks.\n", true
 	case "notams":
 		return "Usage: enaire-drones notams [--lat <lat> --lon <lon> [--radius <m>]] [--fir <ICAO>] [--search <text>] [--limit 50] [--human] [--timeout 25s]\n" +
-			"List active UAS NOTAMs from ENAIRE (NOTAM_UAS_APP_V3/MapServer/1). Example FIRs: LECM, LECB, GCCC.\n", true
+			"List published UAS NOTAMs from ENAIRE (NOTAM_UAS_APP_V3/MapServer/1) with temporal status, UTC/Madrid validity, and item D schedule.\n" +
+			"Example FIRs: LECM, LECB, GCCC.\n", true
 	case "avisos":
 		return "Usage: enaire-drones avisos [--lat <lat> --lon <lon> [--radius <m>]] [--search <text>] [--limit 50] [--human] [--timeout 25s]\n" +
 			"List operational UAS avisos (COATS, danger areas, fauna notices, etc.) from Drones_ZG_Aero_V3/MapServer/2.\n", true
@@ -767,11 +753,13 @@ func commandHelpText(cmd string) (string, bool) {
 			"List restricted UAS geographic zones (R-Restringida, P-Prohibida, TRA, TSA, ENR_5_5) from Drones_ZG_Aero_V3/MapServer/10.\n", true
 	case "infra":
 		return "Usage: enaire-drones infra [--lat <lat> --lon <lon> [--radius <m>]] [--search <text>] [--limit 50] [--human] [--timeout 25s]\n" +
-			"List infrastructure UAS geographic zones (~14,000+ records nationwide; use --lat/--lon for complete local results).\n", true
+			"List infrastructure UAS geographic zones (~14,000+ records nationwide; filtered queries paginate deterministically within bounded page limits).\n", true
 	case "mcp":
 		return "Usage: enaire-drones mcp\nRun the strictly read-only JSON-RPC 2.0 MCP server over stdin/stdout.\n", true
 	case "version":
 		return "Usage: enaire-drones version [--human]\nPrint the CLI version.\n", true
+	case "help":
+		return "Usage: enaire-drones help [command]\nShow general usage or detailed help for one command (check, notams, avisos, zonas, infra, mcp, version, help).\n", true
 	default:
 		return "", false
 	}
